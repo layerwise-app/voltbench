@@ -257,6 +257,11 @@ canvas {
   background: #dfe3d3;
   color: black;
 }
+/* Analog meters show the value on the body, clear of the needle pivot. */
+.read.volt,
+.read.amp {
+  top: 72%;
+}
 .read.display {
   top: 11%;
   width: calc(var(--u) * 1.6);
@@ -575,25 +580,189 @@ td {
   padding: 7px;
 }
 .lab {
-  left: var(--gap);
-  bottom: var(--gap);
-  width: 250px;
-  max-height: 86%;
+  right: var(--gap);
+  top: var(--gap);
+  width: 290px;
+  max-height: calc(100% - var(--gap) * 2 - 62px);
   overflow: auto;
-  box-shadow: 0 0 0 2px var(--accent);
+  box-shadow:
+    0 0 0 2px var(--accent),
+    0 4px 16px #021e1b29;
+}
+.lab > .row small {
+  font-size: 12px;
+  font-weight: 600;
+  color: #60665e;
+}
+.lab > .row .row {
+  gap: 2px;
+}
+.lab h2 {
+  margin: 2px 0 8px;
+}
+.lab .meter {
+  height: 5px;
+  border-radius: 3px;
+  background: var(--edge);
+  overflow: hidden;
+}
+.lab .meter i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.4s;
 }
 .lab p {
   line-height: 1.46;
   padding: 6px 0;
 }
-.lab .now {
-  border-left: 3px solid var(--accent);
-  padding-left: 7px;
+.lab .steps {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0 8px;
+}
+.lab .steps li {
+  display: flex;
+  gap: 9px;
+  padding: 7px 4px;
+  border-radius: 8px;
+  line-height: 1.42;
+  font-size: 13.5px;
+  color: #6b7069;
+}
+.lab .steps li > b {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  font-size: 11px;
+}
+.lab .steps li > b svg {
+  width: 13px;
+  stroke-width: 3;
+}
+.lab .steps li.now {
+  color: inherit;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  font-weight: 650;
+}
+.lab .steps li.now > b {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #21291f;
+}
+.lab .steps li.done {
+  color: inherit;
+}
+.lab .steps li.done > b {
+  background: #166a4b;
+  border-color: #166a4b;
+  color: white;
+}
+.lab .steps strong {
+  display: block;
+}
+.lab .steps li.done p {
+  font-weight: 400;
+  padding: 3px 0 0;
+}
+.lab .steps button {
+  width: 100%;
+  justify-content: space-between;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--edge);
+  font-weight: 600;
+}
+.lab .steps button:hover {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+.lab .summary {
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: color-mix(in srgb, #166a4b 14%, transparent);
+}
+.lab .summary h3 {
+  font-size: 14px;
+  margin: 0;
+}
+.lab .summary p {
+  font-size: 13.5px;
+}
+.lab .summary a {
   font-weight: 700;
+  padding: 4px 0 0;
 }
 .lab.mini {
-  padding: 8px;
-  width: auto;
+  padding: 10px 12px;
+}
+.lab.mini h2 {
+  font-size: 15px;
+  margin: 0 0 6px;
+}
+.welcome {
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: min(430px, calc(100% - 24px));
+  padding: 20px 22px;
+  z-index: 7;
+  display: block;
+  box-shadow:
+    0 0 0 2px var(--accent),
+    0 12px 40px #021e1b59;
+}
+.welcomed .welcome {
+  display: none;
+}
+.welcome h2 {
+  gap: 9px;
+  display: flex;
+  align-items: center;
+  font-size: 22px;
+}
+.welcome p {
+  line-height: 1.5;
+  margin: 10px 0 16px;
+}
+.welcome .choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.welcome .choices > * {
+  flex: 1 1 auto;
+  justify-content: center;
+  gap: 7px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  font-weight: 650;
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+.welcome .choices > .primary {
+  box-shadow: none;
+}
+.welcome .choices svg {
+  width: 16px;
+}
+.overlays.tucked {
+  display: none;
+}
+@media (min-width: 851px) {
+  .guided .overlays,
+  .guided .inspector {
+    right: calc(var(--gap) * 2 + 290px);
+  }
+  .guided .views,
+  .guided .transport {
+    left: calc(50% - 33px);
+  }
 }
 .light main {
   background: #edece5;
@@ -756,14 +925,22 @@ td {
     border-radius: 16px 16px 0 0;
   }
   .lab {
-    bottom: auto;
-    top: 70px;
-    max-height: 27%;
+    top: 64px;
+    right: 12px;
+    max-height: 36%;
     width: calc(100% - 24px);
-    font-size: 12px;
+    font-size: 12.5px;
+    padding: 11px 13px !important;
   }
   .lab p {
     padding: 2px;
+  }
+  .lab .steps li {
+    font-size: 12.5px;
+    padding: 5px 3px;
+  }
+  .lab > .row button[title$='verlays'] {
+    display: none;
   }
   .pin i {
     font-size: 10px;
@@ -876,10 +1053,24 @@ footer a:last-child {
   gap: 48px;
 }
 .drawing {
-  width: 92px;
-  margin-bottom: 15px;
-  background: var(--tile);
-  border-radius: 8px;
+  margin: 0 0 18px;
+}
+.drawing .sheet {
+  position: static;
+  display: block;
+  height: auto;
+  max-width: 100%;
+  background: var(--hole);
+  border-radius: 10px;
+  filter: none;
+}
+.drawing figcaption {
+  font-size: 12px;
+  color: #7b8078;
+  margin-top: 6px;
+}
+.sheet .symbols .terminal {
+  fill: var(--hole);
 }
 .partView section,
 .copy h2 {
@@ -968,26 +1159,21 @@ footer {
     display: none;
   }
 }
-.flat .target svg {
-  width: calc(6.4 * var(--u));
-  height: calc(6.4 * var(--u));
-  pointer-events: none;
-}
+/* Sheet terminals stay invisible until pointed at; wires show the state. */
 .flat .pin {
-  background: var(--tint);
-  box-shadow: inset 0 0 0 2px #effdea;
-  width: calc(var(--u) * 0.27);
-  height: calc(var(--u) * 0.27);
+  background: none;
+  width: max(14px, calc(var(--u) * 0.36));
+  height: max(14px, calc(var(--u) * 0.36));
+}
+.scene.flat .pin:hover,
+.scene.flat .pin:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent);
 }
 .flat .pin:before {
   content: '';
   position: absolute;
   width: 24px;
   height: 24px;
-}
-.drawing svg {
-  display: block;
-  width: 100%;
 }
 .scan {
   background: var(--paper);
@@ -1044,16 +1230,8 @@ footer {
     height: 20px;
   }
   .scene.flat .pin {
-    width: 8px;
-    height: 8px;
-  }
-}
-.guided .lab:not(.mini) {
-  bottom: 44px;
-}
-@media (max-width: 850px) {
-  .guided .lab:not(.mini) {
-    bottom: auto;
+    width: 18px;
+    height: 18px;
   }
 }
 .ghost {
@@ -1141,4 +1319,115 @@ button.error:hover {
   .values span + span:before {
     content: none;
   }
+}
+
+/* Schematic sheet: one SVG in scene units, kept aligned by the renderer. */
+.sheet {
+  --line: #f1f6ee;
+  --label: #ffd36a;
+  --hole: #123d36;
+  --flow: #a6f5ff;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  color: var(--line);
+  font-family: var(--mono);
+  filter: drop-shadow(0 1px 1px #0006);
+}
+.light .sheet {
+  --line: #1d2420;
+  --label: #8a4b00;
+  --hole: #eef1ea;
+  --flow: #0a78c2;
+  filter: none;
+}
+.sheet .wires path,
+.sheet .symbols :is(path, rect, circle) {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 0.07;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.sheet .wires path {
+  transition: stroke 0.2s;
+}
+.sheet .symbols .fill,
+.sheet .dots circle {
+  fill: currentColor;
+  stroke: none;
+}
+.sheet .symbols .hollow {
+  fill: var(--hole);
+}
+.sheet .symbols .thick {
+  stroke-width: 0.14;
+}
+.sheet .symbols .dash {
+  stroke-dasharray: 0.08 0.1;
+}
+.sheet .symbols .lens {
+  fill: var(--glow);
+  fill-opacity: calc(var(--lit, 0) * 0.9);
+}
+.sheet .symbols .face {
+  fill: #0b0d0c;
+  stroke: none;
+}
+.sheet .symbols .seg {
+  stroke: #ff3a1c;
+  stroke-opacity: 0.17;
+  stroke-width: 0.22;
+}
+.sheet .symbols .seg.lit {
+  stroke-opacity: 1;
+}
+.sheet .symbols .lamp {
+  fill: #4a1b14;
+  stroke: none;
+}
+.sheet .symbols .lamp.lit {
+  fill: #ff3a1c;
+}
+.sheet .symbols .wave {
+  stroke-width: 0.08;
+}
+.sheet text {
+  fill: currentColor;
+  stroke: none;
+}
+.sheet .pinname,
+.sheet .pinno {
+  opacity: 0.72;
+}
+.sheet .title {
+  font-weight: 600;
+}
+.sheet .bar {
+  text-decoration: overline;
+}
+.sheet .labels text {
+  fill: var(--label);
+  font-size: 0.36px;
+  font-weight: 600;
+}
+.sheet.values .labels text {
+  display: none;
+}
+.sheet .flows :is(circle, path) {
+  fill: var(--flow);
+  stroke: none;
+}
+.sheet .hits path {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 0.5;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+.sheet .hits path:hover {
+  stroke: #ffc94a55;
 }

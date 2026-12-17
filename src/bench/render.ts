@@ -16,10 +16,17 @@ import {
   model,
   config as C,
   pins,
+  layout,
+  footprint,
   type Item,
   type Circuit
 } from './config';
 import { clamp, type Frame } from './engine';
+import { silkscreen, keyCap, drawReadout, dmmModes } from './panels';
+import { route, ribbonPitch } from './route';
+import { cutaway, cutaways, framing } from './xray';
+import { extent, pinAt, sheet } from './schematic';
+import { animate } from './sketch';
 // Approximate Planckian locus in sRGB, from red heat to a warm filament.
 const bb = [
   '#550700',
@@ -39,6 +46,14 @@ const V = T.Vector3,
   pi = Math.PI;
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 const cache = new Map<string, Promise<T.Group>>();
+const silk = new Map<string, T.CanvasTexture | null>();
+const levers = new Map<string, number>();
+function texture(el: HTMLCanvasElement) {
+  const t = new T.CanvasTexture(el);
+  t.colorSpace = T.SRGBColorSpace;
+  t.anisotropy = 8;
+  return t;
+}
 const paint: Record<string, string> = {
   black: '#15161a',
   graphite: '#292d34',
@@ -63,16 +78,62 @@ const paint: Record<string, string> = {
   amber: '#ef973b',
   support: '#5e5346',
   filament: '#47382b',
-  insidep: '#e96047',
-  insiden: '#5489ec',
-  insidecoil: '#c56529',
-  insidecomm: '#dc8926',
-  insidebrush: '#404448',
-  insidemagnet: '#346795',
-  insidezinc: '#a1a1a2',
-  insideoxide: '#343137',
-  insideseparator: '#e6e6c4'
+  term: '#2a74c9',
+  window: '#0c0e0f',
+  face: '#141516',
+  segdp: '#3b2a28',
+  lever: '#e2e6ea',
+  capbtn: '#e3342a'
 };
+const panelColor: Record<string, string> = {
+  supply: '#d9dcd5',
+  wave: '#d5dce2'
+};
+// Rotary positions from −135° to +135°, measured clockwise from up.
+function knobAngle(p: Item, id: string) {
+  const turn = (x: number) => -2.36 + 4.71 * clamp(x);
+  if (id === 'dial')
+    return (
+      ((dmmModes.find((m) => m[0] === (p.mode || 'V')) || dmmModes[1])[1] *
+        pi) /
+      180
+    );
+  if (id === 'f')
+    return turn(
+      Math.log(p.v / 0.5) / Math.log((p.k === 'clock' ? 1000 : 60) / 0.5)
+    );
+  if (id === 'v') return turn(p.v / 15);
+  if (id === 'i') return turn((p.limit ?? 2) / 2);
+  if (id === 'a') return turn(((p.peak ?? 5) - 0.5) / 4.5);
+  return 0;
+}
+function readout(p: Item, id: string, f?: Frame): [string, string, string] {
+  const s = f?.readings[p.id];
+  if (p.k === 'dmm') {
+    const mode = p.mode || 'V',
+      r = s?.read || 0;
+    if (mode === 'OFF') return ['', '', ''];
+    const note = s?.failed ? 'FUSE' : s?.warning ? '!' : 'DC';
+    if (mode === 'Ω') {
+      if (r > 2e6) return ['0L', 'MΩ', note];
+      return r >= 1e3
+        ? [(r / 1e3).toFixed(r >= 1e5 ? 1 : 2), 'kΩ', note]
+        : [r.toFixed(1), 'Ω', note];
+    }
+    if (mode === 'A')
+      return Math.abs(r) < 0.1
+        ? [(r * 1000).toFixed(1), 'mA', note]
+        : [r.toFixed(3), 'A', note];
+    return Math.abs(r) < 1
+      ? [(r * 1000).toFixed(1), 'mV', note]
+      : [r.toFixed(2), 'V', note];
+  }
+  if (id === 'f')
+    return [p.v < 10 ? p.v.toFixed(1) : String(Math.round(p.v)), 'Hz', ''];
+  if (id === 'v') return [(s?.v ?? 0).toFixed(2), 'V', ''];
+  if (id === 'i') return [Math.abs(s?.i ?? 0).toFixed(3), 'A', ''];
+  return ['', '', ''];
+}
 const led: Record<string, string> = {
   red: '#ff2010',
   blue: '#288aff',
@@ -80,6 +141,19 @@ const led: Record<string, string> = {
   yellow: '#ffcf1e',
   white: '#fffbe8'
 };
+// Standard ribbon conductor colors, brown first.
+const rainbow = [
+  '#7a4524',
+  '#d9271d',
+  '#f27b17',
+  '#f6c516',
+  '#2e9e4a',
+  '#2a63cf',
+  '#7d45bd',
+  '#8a8d91',
+  '#f1f1ec',
+  '#1b1c1f'
+];
 const bands = [
   '#171711',
   '#682f13',
@@ -141,11 +215,24 @@ const pos = (p: Item, a: number[]) =>
   new V(...a).applyAxisAngle(up, (p.r * pi) / 180).add(new V(p.x, 0, p.z));
 function paths(c: Circuit, flat: boolean) {
   const terminals: Record<string, T.Vector3> = {};
+  if (flat) {
+    // The schematic sheet draws its own wires in SVG.
+    const d = sheet(c);
+    for (const p of c.parts)
+      catalog[p.k].pins.forEach((_, j) => {
+        const [x, z] = pinAt(p.k, d.places.get(p.id)!, j);
+        terminals[p.id + '.' + j] = new V(x, 0, z);
+      });
+    return {
+      terminals,
+      probes: new Map<string, never>(),
+      routes: [] as ReturnType<typeof route>,
+      curves: [] as T.CatmullRomCurve3[]
+    };
+  }
   c.parts.forEach((p) =>
     pins(p.k).forEach((a, j) => {
-      const v = pos(p, a);
-      if (flat) v.y = 0;
-      terminals[p.id + '.' + j] = v;
+      terminals[p.id + '.' + j] = pos(p, a);
     })
   );
   const probes = new Map<
@@ -158,42 +245,39 @@ function paths(c: Circuit, flat: boolean) {
       j: number;
     }
   >();
-  if (!flat)
-    for (let p of c.parts)
-      if (['amp', 'volt', 'dmm'].includes(p.k))
-        for (let j = 0; j < 2; j++) {
-          const id = p.id + '.' + j,
-            sign = j ? 1 : -1;
-          const connected = c.wires.find((w) => w.a === id || w.b === id);
-          const tip = connected
-            ? terminals[connected.a === id ? connected.b : connected.a]
-                .clone()
-                .add(new V(0, 0.16, 0))
-            : pos(p, [sign * 2.35, 0.23, 0.46]);
-          const dir = connected
-            ? new V(sign * 0.53, 0.48, 0.94).normalize()
-            : new V(0, 0, 1).applyAxisAngle(up, (p.r * pi) / 180);
-          const end = tip.clone().addScaledVector(dir, 1.85),
-            start = pos(p, [sign * 0.65, 0.54, 2]);
-          const path = new T.CatmullRomCurve3([
-            start,
-            pos(p, [sign * 0.75, 0.38, 2.83]),
-            pos(p, [sign * 1.32, 0.2, 3.26]),
-            new V(
-              (start.x + end.x) * 0.5,
-              0.22,
-              Math.max(end.z, start.z) + 1.64
-            ),
-            end.clone().addScaledVector(dir, 0.56),
-            end
-          ]);
-          probes.set(id, { dir, tip, end, path, j });
-          terminals[id] = connected ? end : tip;
-        }
+  for (let p of c.parts)
+    if (['amp', 'volt', 'dmm'].includes(p.k))
+      for (let j = 0; j < 2; j++) {
+        const id = p.id + '.' + j,
+          sign = j ? 1 : -1;
+        const connected = c.wires.find((w) => w.a === id || w.b === id);
+        const tip = connected
+          ? terminals[connected.a === id ? connected.b : connected.a]
+              .clone()
+              .add(new V(0, 0.16, 0))
+          : pos(p, [sign * 2.35, 0.23, 0.46]);
+        const dir = connected
+          ? new V(sign * 0.53, 0.48, 0.94).normalize()
+          : new V(0, 0, 1).applyAxisAngle(up, (p.r * pi) / 180);
+        const end = tip.clone().addScaledVector(dir, 1.85),
+          start = pos(p, [sign * 0.65, 0.54, 2]);
+        const path = new T.CatmullRomCurve3([
+          start,
+          pos(p, [sign * 0.75, 0.38, 2.83]),
+          pos(p, [sign * 1.32, 0.2, 3.26]),
+          new V((start.x + end.x) * 0.5, 0.22, Math.max(end.z, start.z) + 1.64),
+          end.clone().addScaledVector(dir, 0.56),
+          end
+        ]);
+        probes.set(id, { dir, tip, end, path, j });
+        terminals[id] = connected ? end : tip;
+      }
+  const routes = route(c);
   return {
     terminals,
     probes,
-    curves: c.wires.map(({ a, b }) => {
+    routes,
+    curves: c.wires.map(({ a, b }, i) => {
       const probe = probes.get(a) || probes.get(b);
       if (probe)
         return probes.has(a)
@@ -203,6 +287,61 @@ function paths(c: Circuit, flat: boolean) {
         r = terminals[b].clone();
       l.y += 0.18;
       r.y += 0.18;
+      const plan = routes[i];
+      if (plan?.size) {
+        // One conductor of a flat ribbon, offset from the shared centerline.
+        const spine = new T.CatmullRomCurve3(
+            [plan.a, ...plan.via, plan.b].map(([x, z]) => new V(x, 0.1, z)),
+            false,
+            'centripetal'
+          ),
+          o = (plan.slot! - (plan.size - 1) / 2) * ribbonPitch,
+          n = Math.max(8, Math.round(spine.getLength() / 0.3));
+        const body = spine.getSpacedPoints(n).map((v, k) => {
+          const t = spine.getTangentAt(Math.min(0.999, Math.max(0.001, k / n)));
+          return v
+            .clone()
+            .add(new V(-t.z, 0, t.x).normalize().multiplyScalar(o));
+        });
+        const lift = (v: T.Vector3, toward: T.Vector3, y: number) =>
+          v.clone().lerp(toward, 0.45).setY(y);
+        return new T.CatmullRomCurve3(
+          [l, lift(l, body[0], 0.32), ...body, lift(r, body[n], 0.32), r],
+          false,
+          'centripetal',
+          0.4
+        );
+      }
+      // Leads leave each terminal outward before dropping to the mat.
+      const facing =
+        plan &&
+        (plan.b[0] - plan.a[0]) * (plan.a[0] - l.x) +
+          (plan.b[1] - plan.a[1]) * (plan.a[1] - l.z) >
+          -0.2 &&
+        (plan.a[0] - plan.b[0]) * (plan.b[0] - r.x) +
+          (plan.a[1] - plan.b[1]) * (plan.b[1] - r.z) >
+          -0.2;
+      if (plan && (plan.via.length || (facing && l.distanceTo(r) > 1.6))) {
+        const out = (v: T.Vector3, [x, z]: number[]) =>
+          new V(
+            v.x + (x - v.x) * 0.5,
+            Math.max(0.3, v.y * 0.75),
+            v.z + (z - v.z) * 0.5
+          );
+        return new T.CatmullRomCurve3(
+          [
+            l,
+            out(l, plan.a),
+            new V(plan.a[0], 0.16, plan.a[1]),
+            ...plan.via.map(([x, z]) => new V(x, 0.14, z)),
+            new V(plan.b[0], 0.16, plan.b[1]),
+            out(r, plan.b),
+            r
+          ],
+          false,
+          'centripetal'
+        );
+      }
       let dist = l.distanceTo(r);
       let q = (t: number, x = 0, z = 0, y = 0.14) => {
         let v = l.clone().lerp(r, t);
@@ -244,11 +383,11 @@ function paths(c: Circuit, flat: boolean) {
                   q(0.997, -0.21, -0.58, 0.78)
                 ]
               : [
-                  q(0.22, 0, 0.24, 0.23),
-                  q(0.55, 0, Math.min(dist * 0.2, 1)),
-                  q(0.8, 0, 0.23, 0.25)
+                  q(0.22, 0, 0.14, 0.23),
+                  q(0.55, 0, Math.min(dist * 0.1, 0.5)),
+                  q(0.8, 0, 0.14, 0.25)
                 ];
-      return new T.CatmullRomCurve3(flat ? [l, r] : [l, ...mid, r]);
+      return new T.CatmullRomCurve3([l, ...mid, r]);
     })
   };
 }
@@ -290,6 +429,13 @@ export async function start(
     forceWebGL: query.has('webgl')
   });
   await renderer.init();
+  await Promise.all(
+    [
+      '800 40px "DM Sans Variable"',
+      '40px DSEG',
+      '600 40px "IBM Plex Mono"'
+    ].map((f) => document.fonts.load(f))
+  ).catch(() => {});
   el.dataset.backend =
     'isWebGPUBackend' in renderer.backend ? 'WebGPUBackend' : 'WebGLBackend';
   let scene = new T.Scene(),
@@ -363,9 +509,11 @@ export async function start(
     }
   }
   let cleanup = () => {};
+  const owned: T.Texture[] = [];
   function clear() {
     cleanup();
     cleanup = () => {};
+    for (const t of owned.splice(0)) t.dispose();
     group.traverse((o) => {
       if (o instanceof T.Mesh || o instanceof T.Sprite) {
         if (!o.userData.shared && o instanceof T.Mesh) o.geometry.dispose();
@@ -413,6 +561,19 @@ export async function start(
     parent.add(sp);
     return sp;
   }
+  // Indicator brightness from 0 to 1.
+  function ledLevel(p: Item, id: string, f?: Frame) {
+    const s = f?.readings[p.id];
+    if (id === 'pwr') return 0.8;
+    if (thumb) return id === 'o0' || id === 'cv' ? 1 : 0;
+    if (id === 'cv') return s && !s.cc ? 1 : 0;
+    if (id === 'cc') return s?.cc ? 1 : 0;
+    if (p.k === 'clock' && p.v > 24) return 0.55;
+    const j = +id.slice(1);
+    if (!s?.out.length)
+      return ['input', 'button'].includes(p.k) && p.on ? 1 : 0;
+    return s.out[j] ? 1 : 0;
+  }
   let samples: T.Vector3[][] = [];
   function rebuild(o: Options) {
     clear();
@@ -421,13 +582,64 @@ export async function start(
     c = o.c;
     flat = o.flat;
     floor.visible = !thumb;
-    const { terminals, curves, probes } = paths(c, flat);
+    const { terminals, curves, probes, routes } = paths(c, flat);
     samples = curves.map((v) => v.getSpacedPoints(60));
+    const drawing = flat ? sheet(c) : undefined;
+    if (drawing) {
+      // Keep the SVG sheet registered with the camera and animate it.
+      tick.push((o, dt) => {
+        const g = document.getElementById('sheet') as SVGGElement | null;
+        if (!g) return;
+        const [ox, oy] = project(new V()),
+          [ax, ay] = project(new V(1, 0, 0)),
+          [bx, by] = project(new V(0, 0, 1));
+        g.setAttribute(
+          'transform',
+          `matrix(${ax - ox} ${ay - oy} ${bx - ox} ${by - oy} ${ox} ${oy})`
+        );
+        animate(g, drawing, o, dt, (key) =>
+          o.f ? tint(o.f, key, o.over, '') : ''
+        );
+      });
+      drawing.wirePaths.forEach((path, i) => {
+        if (!path) return;
+        // Wire buttons sit halfway along each drawn path.
+        let total = 0;
+        for (let k = 1; k < path.length; k++)
+          total +=
+            Math.abs(path[k][0] - path[k - 1][0]) +
+            Math.abs(path[k][1] - path[k - 1][1]);
+        let left = total / 2,
+          mid = new V(path[0][0], 0, path[0][1]);
+        for (let k = 1; k < path.length; k++) {
+          const l =
+            Math.abs(path[k][0] - path[k - 1][0]) +
+            Math.abs(path[k][1] - path[k - 1][1]);
+          if (left <= l) {
+            const t = l ? left / l : 0;
+            mid = new V(
+              path[k - 1][0] + (path[k][0] - path[k - 1][0]) * t,
+              0,
+              path[k - 1][1] + (path[k][1] - path[k - 1][1]) * t
+            );
+            break;
+          }
+          left -= l;
+        }
+        tick.push(() => place('wire' + i, mid));
+      });
+    }
     let sphere = new T.SphereGeometry(0.076, 10, 8);
     const atlas: number[] = [],
       phases: number[] = [];
     const gpu = el.dataset.backend === 'WebGPUBackend' && !thumb;
-    const dots = (path: T.CatmullRomCurve3, current: (f: Frame) => number) => {
+    // Markers parked far below the mat while their path is hidden.
+    let park = -1;
+    const dots = (
+      path: T.CatmullRomCurve3,
+      current: (f: Frame) => number,
+      hide?: (o: Options) => boolean
+    ) => {
       let length = path.getLength(),
         n = Math.max(2, Math.round(length / 0.61)),
         offset = 0;
@@ -445,13 +657,23 @@ export async function start(
       const line = path.getSpacedPoints(200),
         dummy = new T.Object3D();
       const base = phases.length;
+      const start = atlas.length / 4;
       if (gpu) {
-        for (let j = 0; j < n; j++) phases.push(j / n, atlas.length / 4);
+        for (let j = 0; j < n; j++) phases.push(j / n, start);
         for (let v of line) atlas.push(v.x, v.y, v.z, 1);
+        if (hide && park < 0) {
+          park = atlas.length / 4;
+          for (let k = 0; k <= 200; k++) atlas.push(0, -1e4, 0, 1);
+        }
       }
-      tick.push(({ f, over, run, arrows }, dt) => {
-        const i = f ? current(f) : 0;
-        balls.visible = over.includes('Current') && !thumb;
+      tick.push((o, dt) => {
+        const { f, over, run, arrows } = o,
+          i = f ? current(f) : 0,
+          gone = !!hide?.(o);
+        if (gpu)
+          for (let j = 0; j < n; j++)
+            phases[base + j * 2 + 1] = gone ? park : start;
+        balls.visible = over.includes('Current') && !thumb && !gone;
         if (!balls.visible) return;
         if (run && !reduced && length > 0.01 && Math.abs(i) > 1e-7)
           offset =
@@ -516,7 +738,10 @@ export async function start(
     curves.forEach((path, i) => {
       let wire = c.wires[i],
         probe = probes.get(wire.a) || probes.get(wire.b),
-        base = C.leads[probe?.j ?? wire.c],
+        ribbon = routes[i]?.size !== undefined,
+        base = ribbon
+          ? rainbow[routes[i].slot! % rainbow.length]
+          : C.leads[probe?.j ?? wire.c],
         col = uniform(new T.Color(base)),
         mat = new T.MeshStandardNodeMaterial({ roughness: 0.41 });
       mat.colorNode = col;
@@ -524,7 +749,7 @@ export async function start(
         new T.TubeGeometry(
           path,
           80,
-          flat ? 0.046 : probe ? 0.065 : 0.119,
+          flat ? 0.046 : probe ? 0.065 : ribbon ? ribbonPitch * 0.5 : 0.119,
           12,
           false
         ),
@@ -532,7 +757,7 @@ export async function start(
       );
       group.add(mesh);
       mesh.castShadow = true;
-      if (!flat && !probe) {
+      if (!flat && !probe && !ribbon) {
         let pts = path
           .getSpacedPoints(64)
           .map((a) => new V(a.x + 0.055, 0.025, a.z - 0.045));
@@ -563,19 +788,28 @@ export async function start(
       obj.position.set(p.x, 0, p.z);
       obj.rotation.y = rot;
       group.add(obj);
+      const lay = layout(p.k),
+        [fx, fz] = footprint(p.k);
       const a = terminals[p.id + '.0'],
         b = terminals[p.id + '.1'];
-      if (b && m !== 'board' && !o.solo && s.category !== 'Meters')
-        dots(new T.CatmullRomCurve3([a, b]), (f) => f.readings[p.id]?.i || 0);
+      if (b && m !== 'board' && !o.solo && !flat && s.category !== 'Meters')
+        dots(
+          new T.CatmullRomCurve3([a, b]),
+          (f) => f.readings[p.id]?.i || 0,
+          cutaways(p.k) ? (o) => o.xray === p.id : undefined
+        );
+      const spot = flat ? drawing!.places.get(p.id)! : undefined,
+        below = spot
+          ? new V(spot.x, 0, spot.z + extent(p.k, spot.r)[1] + 0.75)
+          : undefined;
       tick.push(({ f, over }) => {
         place(
           'part' + p.id,
-          pos(p, [0, flat ? 0 : m === 'bulb' ? 2.15 : 1, 0])
+          spot
+            ? new V(spot.x, 0, spot.z)
+            : pos(p, [0, lay ? lay.deck : m === 'bulb' ? 2.15 : 1, 0])
         );
-        place(
-          'tag' + p.id,
-          pos(p, [0, 0, p.k === 'pack' || p.k === 'aa' ? 3.97 : 2.02])
-        );
+        place('tag' + p.id, below || pos(p, [0, 0, fz + 0.55]));
         s.pins.forEach((_, j) => {
           let id = p.id + '.' + j;
           place('pin' + id, terminals[id]);
@@ -587,6 +821,111 @@ export async function start(
       if (flat) {
         if (!--pending) ready('');
         return;
+      }
+      if (lay) {
+        // Printed artwork, live readouts and indicator glow.
+        const flip = ((Math.round(p.r / 90) % 4) + 4) % 4 === 2,
+          name = p.k + (flip ? ':flip' : '');
+        let tex = silk.get(name);
+        if (tex === undefined) {
+          const el = silkscreen(p.k, flip);
+          tex = el ? texture(el) : null;
+          silk.set(name, tex);
+        }
+        const board = m === 'board';
+        if (tex) {
+          const [w, h] =
+            p.k === 'dmm'
+              ? [3.1, 3.78]
+              : board
+                ? [lay.w - 0.1, lay.h - 0.1]
+                : [lay.w - 0.34, lay.h - 0.34];
+          const decal = new T.Mesh(
+            new T.PlaneGeometry(w, h),
+            new T.MeshStandardNodeMaterial({
+              map: tex,
+              transparent: true,
+              roughness: 0.62,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2
+            })
+          );
+          decal.rotation.x = -pi / 2;
+          decal.position.y = lay.deck;
+          decal.receiveShadow = true;
+          obj.add(decal);
+        }
+        const lift = p.k === 'dmm' ? 0.045 : 0.062;
+        for (const sc of lay.screens) {
+          const el = document.createElement('canvas');
+          el.width = Math.round(sc.w * 230);
+          el.height = Math.round(sc.h * 230);
+          const t = texture(el),
+            lcd = p.k === 'dmm';
+          owned.push(t);
+          const mesh = new T.Mesh(
+            new T.PlaneGeometry(sc.w, sc.h),
+            lcd
+              ? new T.MeshStandardNodeMaterial({ map: t, roughness: 0.3 })
+              : new T.MeshBasicNodeMaterial({ map: t })
+          );
+          mesh.rotation.x = -pi / 2;
+          mesh.position.set(sc.x, lay.deck + lift, sc.z);
+          obj.add(mesh);
+          let last = '-';
+          tick.push(({ f }) => {
+            const [v, u, n] = readout(p, sc.id, f),
+              key = v + u + n;
+            if (key === last) return;
+            last = key;
+            drawReadout(el, v, u, sc.c, lcd, n);
+            t.needsUpdate = true;
+          });
+        }
+        for (const key of lay.keys) {
+          let cap = silk.get('key:' + key.id);
+          if (!cap) silk.set('key:' + key.id, (cap = texture(keyCap(key.id))));
+          const mesh = new T.Mesh(
+            new T.PlaneGeometry(key.w, key.h),
+            new T.MeshBasicNodeMaterial({ map: cap, transparent: true })
+          );
+          mesh.rotation.x = -pi / 2;
+          mesh.position.set(key.x, lay.deck + 0.182, key.z);
+          obj.add(mesh);
+        }
+        for (const d of lay.leds) {
+          const g = glow(obj, lay.deck + 0.28, d.id === 'pwr' ? 0.6 : 1, d.c);
+          g.position.x = d.x;
+          g.position.z = d.z;
+          tick.push(
+            ({ f }) => (g.material.opacity = ledLevel(p, d.id, f) * 0.55)
+          );
+        }
+        if (lay.digit) {
+          const [x, z, w, h] = lay.digit,
+            dw = w * 0.6,
+            dh = h * 0.72,
+            cx = x - w * 0.04;
+          [
+            [0, -dh / 2],
+            [dw / 2, -dh / 4],
+            [dw / 2, dh / 4],
+            [0, dh / 2],
+            [-dw / 2, dh / 4],
+            [-dw / 2, -dh / 4],
+            [0, 0]
+          ].forEach(([u, v], j) => {
+            const g = glow(obj, 0.75, 1.5, '#ff3010');
+            g.position.x = cx + u;
+            g.position.z = z + v;
+            tick.push(
+              ({ f }) =>
+                (g.material.opacity = f?.readings[p.id]?.bits[j] ? 0.42 : 0)
+            );
+          });
+        }
       }
       if (s.category === 'Meters' && p.k !== 'probe' && !thumb) {
         for (let j = 0; j < 2; j++) {
@@ -617,10 +956,15 @@ export async function start(
           }
         }
       }
-      const long = ['aa', 'pack', 'nine', 'dmm', 'volt', 'amp'].includes(p.k),
-        size = long ? 8.8 : m === 'bulb' ? 5.6 : 4;
-      shadow(p.x + 0.3, p.z - 0.31, 6.9, size * 1.29, rot, 0.81);
-      shadow(p.x, p.z, long ? 5.3 : 6.25, size, rot, 1);
+      if (lay) {
+        shadow(p.x + 0.3, p.z - 0.31, fx * 2 + 2.6, fz * 2 + 2.8, rot, 0.7);
+        shadow(p.x, p.z, fx * 2 + 1.6, fz * 2 + 1.6, rot, 0.9);
+      } else {
+        const long = ['aa', 'pack', 'nine', 'volt', 'amp'].includes(p.k),
+          size = long ? 8.8 : m === 'bulb' ? 5.6 : 4;
+        shadow(p.x + 0.3, p.z - 0.31, 6.9, size * 1.29, rot, 0.81);
+        shadow(p.x, p.z, long ? 5.3 : 6.25, size, rot, 1);
+      }
       if (p.k === 'resistor') {
         const smoke = glow(obj, 0.56, 1.35, '#c4c9c4');
         let elapsed = 0;
@@ -633,77 +977,22 @@ export async function start(
           smoke.material.opacity = 0.5 * (1 - elapsed);
         });
       }
-      if (p.k === 'npn') {
-        const carriers = new T.InstancedMesh(
-          new T.SphereGeometry(0.052, 8, 6),
-          new T.MeshBasicMaterial({ color: 0xffea72, depthTest: false }),
-          9
-        );
-        carriers.renderOrder = 7;
-        obj.add(carriers);
-        let phase = 0;
-        tick.push(({ xray, f, run }, dt) => {
-          carriers.visible = xray === p.id;
-          if (!carriers.visible) return;
-          let i = Math.abs(f?.readings[p.id]?.i || 0);
-          if (run && !reduced && i > 1e-7)
-            phase = (phase + dt * Math.log10(1 + i * 1e5) * 0.26) % 1;
-          for (let j = 0; j < 9; j++)
-            carriers.setMatrixAt(
-              j,
-              new T.Matrix4().makeTranslation(
-                0.65 - 1.3 * ((j / 9 + phase) % 1),
-                1.94,
-                ((j % 3) - 1) * 0.21
-              )
-            );
-          carriers.instanceMatrix.needsUpdate = true;
+      // Cutaway parts built at run time for the X-ray view.
+      const cut = cutaway(p);
+      if (cut) {
+        cut.group.visible = false;
+        obj.add(cut.group);
+        owned.push(...cut.textures);
+        tick.push(({ xray, f, run, arrows }, dt) => {
+          cut.group.visible = xray === p.id;
+          if (cut.group.visible)
+            cut.update(f?.readings[p.id], {
+              f,
+              dt,
+              run: run && !reduced,
+              arrows
+            });
         });
-      }
-      if (['nand', 'not'].includes(p.k)) {
-        const trace = (v: number[][]) => {
-          let mesh = new T.Mesh(
-            new T.TubeGeometry(
-              new T.CatmullRomCurve3(v.map(([x, z]) => new V(x, 0.56, z))),
-              32,
-              0.036,
-              8,
-              false
-            ),
-            new T.MeshBasicMaterial({ color: 0xffc65c })
-          );
-          obj.add(mesh);
-          tick.push(({ xray }) => (mesh.visible = xray === p.id));
-        };
-        if (p.k === 'nand') {
-          for (let z of [-1.04, -0.17])
-            trace([
-              [-0.52, z],
-              [0.52, z]
-            ]);
-          for (let x of [-0.52, 0.52])
-            trace([
-              [x, -1.04],
-              [x, -0.17]
-            ]);
-          trace([
-            [1.85, 0],
-            [0, -0.17],
-            [-0.52, 0.1],
-            [-0.52, 0.58],
-            [0.52, 0.58],
-            [0.52, 1.1]
-          ]);
-        } else {
-          trace([
-            [0, -1.1],
-            [0, 1.1]
-          ]);
-          trace([
-            [0, 0],
-            [1.85, 0]
-          ]);
-        }
       }
       if (!cache.has(p.k))
         cache.set(
@@ -716,11 +1005,54 @@ export async function start(
           if (disposed || token !== generation) return;
           let copy = original.clone();
           obj.add(copy);
+          const meshes: T.Mesh<T.BufferGeometry, T.Material>[] = [];
           copy.traverse((o) => {
-            if (!(o instanceof T.Mesh)) return;
+            if (o instanceof T.Mesh) meshes.push(o);
+          });
+          // Knobs and the toggle lever turn about their own pivots.
+          const pivots: [T.Object3D, string][] = [];
+          for (const o of meshes) {
+            const name: string = o.material.name,
+              id = name.split('_')[1],
+              n = name.startsWith('knob')
+                ? lay?.knobs.find((q) => q.id === id)
+                : undefined,
+              at = n
+                ? [n.x, 0, n.z]
+                : name === 'lever' && lay?.lever
+                  ? [lay.lever[0], 0.6, lay.lever[1]]
+                  : undefined;
+            if (!at) continue;
+            const key = n ? id : 'lever';
+            let pivot = pivots.find((q) => q[1] === key)?.[0];
+            if (!pivot) {
+              pivot = new T.Group();
+              pivot.position.set(at[0], at[1], at[2]);
+              copy.add(pivot);
+              pivots.push([pivot, key]);
+            }
+            pivot.add(o);
+            o.position.set(
+              o.position.x - at[0],
+              o.position.y - at[1],
+              o.position.z - at[2]
+            );
+          }
+          tick.push((_, dt) => {
+            for (const [pivot, key] of pivots)
+              if (key === 'lever') {
+                const target = p.on ? -0.52 : 0.52,
+                  now = levers.get(p.id) ?? target,
+                  next = reduced
+                    ? target
+                    : T.MathUtils.damp(now, target, 16, dt);
+                levers.set(p.id, next);
+                pivot.rotation.x = next;
+              } else pivot.rotation.y = -knobAngle(p, key);
+          });
+          for (const o of meshes) {
             o.userData.shared = true;
             const name: string = o.material.name,
-              inside = name.startsWith('inside'),
               glass = name === 'glass' || name === 'stem',
               metal = [
                 'chrome',
@@ -729,11 +1061,30 @@ export async function start(
                 'brass',
                 'silver',
                 'support',
-                'insidecoil'
+                'lever'
               ].includes(name);
-            o.castShadow = !glass && !inside;
+            o.castShadow = !glass;
             o.receiveShadow = !glass;
-            let color = paint[name] || '#eaeae3';
+            let color =
+              name === 'mask' || name === 'case'
+                ? lay?.mask || paint.board
+                : name === 'panel'
+                  ? panelColor[p.k]
+                  : name.startsWith('knobmark')
+                    ? '#f6f6ef'
+                    : name.startsWith('knobcap')
+                      ? '#34383d'
+                      : name.startsWith('knob')
+                        ? '#1b1d20'
+                        : name.startsWith('key_')
+                          ? '#3d434a'
+                          : name.startsWith('seg') && name !== 'segdp'
+                            ? '#3b2a28'
+                            : paint[name] || '#eaeae3';
+            const lamp = name.startsWith('led_')
+              ? lay?.leds.find((q) => 'led_' + q.id === name)
+              : undefined;
+            if (lamp) color = lamp.c;
             if (name.startsWith('band')) {
               let exp = Math.floor(Math.log10(p.v)) - 1,
                 n = Math.round(p.v / 10 ** exp);
@@ -756,52 +1107,21 @@ export async function start(
               mat.depthWrite = false;
               mat.envMapIntensity = 3;
             }
-            let start = o.position.clone(),
-              sc = o.scale.clone();
+            let start = o.position.clone();
             tick.push(({ f, xray, over, run }, dt) => {
               let state = f?.readings[p.id],
                 active = xray === p.id;
-              o.visible = inside
-                ? active
-                : !(
-                    active &&
-                    [
-                      'bulb',
-                      'aa',
-                      'motor',
-                      'diode',
-                      'zener',
-                      'npn',
-                      'nand',
-                      'not'
-                    ].includes(m === 'board' ? p.k : m) &&
-                    [
-                      'sleeve',
-                      'glass',
-                      'black',
-                      'silver',
-                      'graphite',
-                      'chrome',
-                      'fan',
-                      'lens',
-                      'copper',
-                      'board',
-                      'ivory',
-                      'amber'
-                    ].includes(name)
-                  );
+              o.visible = !(active && cut?.hide.includes(name));
               if (!o.visible) return;
-              const dedicated = [
-                'bulb',
-                'aa',
-                'motor',
-                'diode',
-                'zener',
-                'npn',
-                'nand',
-                'not'
-              ].includes(m === 'board' ? p.k : m);
-              if (!dedicated && !metal && !glass && !inside) {
+              if (cut?.ghost.includes(name) && mat.userData.ghost !== active) {
+                // The housing turns to faint glass so the inside shows.
+                mat.userData.ghost = active;
+                mat.transparent = active || glass;
+                mat.opacity = active ? 0.12 : glass ? 0.21 : 1;
+                mat.depthWrite = !active && !glass;
+                mat.needsUpdate = true;
+              }
+              if (!cut && !metal && !glass) {
                 // For simple packages the housing lifts away from the contacts.
                 o.position.y = start.y + (active ? 0.68 : 0);
                 if (mat.transparent !== active) {
@@ -815,24 +1135,38 @@ export async function start(
                 : thumb
                   ? 0.57
                   : clamp(((state?.t || 293) - 900) / 1600) ** 2.6;
+              if (lamp) {
+                const a = ledLevel(p, lamp.id, f);
+                mat.color.set(color).multiplyScalar(0.35 + a * 0.65);
+                mat.emissive.set(color).multiplyScalar(a * 2.4);
+                return;
+              }
+              if (name.startsWith('seg') && name !== 'segdp') {
+                const lit = !thumb && !!state?.bits[+name[3]];
+                mat.color.set(lit ? '#ff4a2a' : '#3b2a28');
+                mat.emissive.set(lit ? '#ff2a10' : '#000').multiplyScalar(2.6);
+                return;
+              }
+              if (name.startsWith('key_')) {
+                const on = (p.mode || 'sine') === name.slice(4);
+                mat.color.set(on ? '#ffd15a' : '#3d434a');
+                mat.emissive.set(on ? '#ffb21e' : '#000').multiplyScalar(0.5);
+                return;
+              }
+              if (name === 'capbtn')
+                o.position.y = start.y - (p.on && !thumb ? 0.15 : 0);
               if (name === 'slider')
                 o.position.x = start.x - (p.on || thumb ? 0 : 1.02);
               if (name === 'green' && m === 'switch')
                 o.visible = !!p.on || thumb;
               if (name === 'red' && p.k === 'push')
                 o.position.y = start.y - (p.on ? 0.18 : 0);
-              if (
-                (name === 'fan' ||
-                  name === 'insidecoil' ||
-                  name === 'insidecomm') &&
-                run &&
-                !reduced
-              ) {
+              if (name === 'fan' && run && !reduced) {
                 let omega = state?.omega || 0;
                 o.rotation.y += dt * omega;
-                if (name === 'fan') o.visible = !active && Math.abs(omega) < 36;
+                o.visible = !active && Math.abs(omega) < 36;
               }
-              if (name === 'dial')
+              if (name === 'dial' && p.k === 'pot')
                 o.rotation.y =
                   p.k === 'pot'
                     ? p.v * 4 - 2
@@ -841,24 +1175,6 @@ export async function start(
                       : p.mode === 'Ω'
                         ? -0.83
                         : 0.83;
-              if (active && p.k === 'aa' && inside)
-                o.position.z =
-                  start.z +
-                    (
-                      {
-                        insidezinc: 0.62,
-                        insideseparator: 0.05,
-                        insideoxide: -0.5
-                      } as Record<string, number>
-                    )[name] || 0;
-              if (name === 'insidegap')
-                o.scale.x = sc.x * clamp(1 - (state?.v || 0) * 0.78, 0.24, 3);
-              if (inside && m === 'board')
-                mat.color.set(
-                  state?.bits[+name.at(-1)!] === name.startsWith('insiden')
-                    ? '#80ff68'
-                    : '#57636a'
-                );
               if (name === 'filament') {
                 mat.emissive
                   .copy(blackbody(state?.t || 2400))
@@ -867,8 +1183,10 @@ export async function start(
                 mat.color.set(brightness > 0.1 ? '#fff6ad' : '#363130');
               }
               if (name === 'glass' && m === 'bulb') {
-                mat.emissive.set('#ff7005').multiplyScalar(brightness * 0.7);
-                mat.opacity = 0.17 + brightness * 0.066;
+                mat.emissive
+                  .set('#ff7005')
+                  .multiplyScalar(brightness * (active ? 0.15 : 0.7));
+                mat.opacity = active ? 0.07 : 0.17 + brightness * 0.066;
               }
               if (name === 'lens')
                 mat.emissive
@@ -884,7 +1202,7 @@ export async function start(
                 );
               if (name === 'silver' && m === 'fuse' && state?.failed)
                 o.visible = false;
-              if (!inside && !glass && name !== 'tip')
+              if (!glass && name !== 'tip')
                 mat.color
                   .set(color)
                   .lerp(
@@ -896,7 +1214,7 @@ export async function start(
               if (state?.failed) mat.color.multiplyScalar(0.18);
               if (name === 'lens' && state?.failed) mat.emissive.set(0);
             });
-          });
+          }
           if (p.k === 'motor') {
             const disc = new T.Mesh(
               new T.CylinderGeometry(1.73, 1.73, 0.06, 48),
@@ -1005,6 +1323,7 @@ export async function start(
   let px = 1,
     slow = 0,
     lightMode = false;
+  const focus = { x: 0, z: 0, k: 1 };
   function draw(now: number) {
     if (disposed) return;
     raf = requestAnimationFrame(draw);
@@ -1033,37 +1352,91 @@ export async function start(
       renderer.setPixelRatio(px);
       slow = 0;
     }
+    // A lab card covers part of the canvas, so the circuit is framed in the
+    // space beside it on wide screens and below it on phones. On phones an
+    // X-ray close-up also sits between the overlay chips and the inspector.
+    const main = o.solo || thumb ? null : el.closest('main'),
+      rect = (q: string) => main?.querySelector(q)?.getBoundingClientRect(),
+      edge = el.getBoundingClientRect(),
+      wide = w > 850,
+      card = rect('.lab'),
+      side = card && wide ? edge.right - card.left : 0,
+      closeup = !wide && !flat && !!o.xray,
+      chips = closeup ? rect('.quick') : undefined,
+      drawer = closeup ? rect('.inspector') : undefined;
+    const top = wide
+        ? 0
+        : Math.max(
+            0,
+            card ? card.bottom - edge.top - 50 : 0,
+            chips?.height ? chips.bottom - edge.top : 0
+          ),
+      bottom = drawer ? Math.max(0, edge.bottom - drawer.top) : 0;
     const target = flat ? pi / 2 - 0.0001 : tilt;
     view = reduced ? target : T.MathUtils.damp(view, target, 12, dt);
     let r = flat ? 0 : az;
-    let bounds = thumb
-      ? 7.9
-      : o.solo
-        ? 8
-        : Math.max(18, ...c.parts.map((p) => Math.abs(p.x) * 2 + 6));
+    const solo = o.solo && c.parts[0] ? footprint(c.parts[0].k) : [3, 3];
+    // The schematic frames the drawn sheet around its own center.
+    const paper =
+        flat && !o.solo && c.parts.length ? sheet(c).bounds : undefined,
+      cx = paper ? (paper[0] + paper[2]) / 2 : 0,
+      cz = paper ? (paper[1] + paper[3]) / 2 : 0;
+    let bounds = paper
+      ? Math.max(12, paper[2] - paper[0] + 3)
+      : thumb
+        ? Math.max(7.9, solo[0] * 2 + 1.2)
+        : o.solo
+          ? Math.max(8, solo[0] * 2 + 2)
+          : Math.max(
+              18,
+              ...c.parts.map(
+                (p) => Math.abs(p.x) * 2 + footprint(p.k)[0] * 2 + 2.5
+              )
+            );
     scale =
       Math.min(
-        (w - (w > 850 && !o.solo ? 410 : 0)) / bounds,
-        h /
-          (thumb
-            ? 7.9
-            : o.solo
-              ? 8
-              : Math.max(14, ...c.parts.map((p) => Math.abs(p.z) * 2 + 6)))
+        (w - (wide && !o.solo ? Math.max(410, 254 + side) : 0)) / bounds,
+        (h - top - bottom) /
+          (paper
+            ? Math.max(9, paper[3] - paper[1] + 3)
+            : thumb
+              ? Math.max(7.9, solo[1] * 2 + 1.2)
+              : o.solo
+                ? Math.max(8, solo[1] * 2 + 2)
+                : Math.max(
+                    14,
+                    ...c.parts.map(
+                      (p) => Math.abs(p.z) * 2 + footprint(p.k)[1] * 2 + 2.5
+                    )
+                  ))
       ) * zoom;
+    // An X-ray brings its part close.
+    const seen =
+        !flat && o.xray ? c.parts.find((q) => q.id === o.xray) : undefined,
+      ease = reduced ? 1 : 1 - Math.exp(-6 * dt);
+    // Aim at the middle of the cutaway, which stands above the mat.
+    const fit = seen ? framing(seen.k) : { lift: 0, fit: 1 },
+      rise = fit.lift / Math.tan(view),
+      size = seen ? Math.max(...footprint(seen.k)) * 2 * fit.fit : 1;
+    focus.x += ((seen ? seen.x - rise * Math.sin(r) : 0) - focus.x) * ease;
+    focus.z += ((seen ? seen.z - rise * Math.cos(r) : 0) - focus.z) * ease;
+    focus.k += ((seen ? clamp(bounds / size, 1, 4) : 1) - focus.k) * ease;
+    scale *= focus.k;
     el.parentElement!.style.setProperty('--u', scale + 'px');
     el.parentElement!.style.setProperty('--az', r + 'rad');
-    let shift = (!o.solo && w > 850 ? 24 : 0) / scale;
+    // Center the circuit between the tray and the right column.
+    let shift = (!o.solo && wide ? (side ? (244 - side) / 2 : 24) : 0) / scale;
     camera.left = -w / scale / 2 - shift;
     camera.right = w / scale / 2 - shift;
-    camera.top = h / scale / 2 + (thumb ? 1 : o.solo ? 0.88 : 0.47);
+    camera.top =
+      (h + top - bottom) / scale / 2 + (thumb ? 1 : o.solo ? 0.88 : 0.47);
     camera.bottom = camera.top - h / scale;
     camera.position.set(
-      x + 45 * Math.cos(view) * Math.sin(r),
+      x + cx + focus.x + 45 * Math.cos(view) * Math.sin(r),
       45 * Math.sin(view),
-      z + 45 * Math.cos(view) * Math.cos(r)
+      z + cz + focus.z + 45 * Math.cos(view) * Math.cos(r)
     );
-    camera.lookAt(x, 0, z);
+    camera.lookAt(x + cx + focus.x, 0, z + cz + focus.z);
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
     for (let fn of tick) fn(o, dt);

@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react';
 import { notFound } from '@tanstack/react-router';
 import { Bench, Header } from './Bench';
-import { catalog, item, keys, config } from './config';
+import { catalog, item, keys, config, type Item } from './config';
 import { labs } from './labs';
 import { reference } from './reference';
 import { examples } from './circuits';
-import { SymbolView } from './Symbol';
+import { figure } from './sketch';
 import { seo } from '~/utils/seo';
 import { siteUrl } from '~/lib/site';
 import { ArrowUpRight, ArrowLeft } from 'lucide-react';
@@ -66,6 +66,22 @@ function Footer() {
     </footer>
   );
 }
+function Drawing({ p, name }: { p: Item; name: string }) {
+  const { svg, box } = figure(p);
+  return (
+    <figure className="drawing">
+      <svg
+        className="sheet"
+        viewBox={box.join(' ')}
+        style={{ width: box[2] * 52 }}
+        role="img"
+        aria-label={name + ' schematic symbol'}
+        dangerouslySetInnerHTML={{ __html: svg }}
+      />
+      <figcaption>Schematic symbol</figcaption>
+    </figure>
+  );
+}
 export function Page({ path }: { path: string }) {
   let [, type, key] = path.split('/'),
     lab = type === 'labs' && labs[+key - 1],
@@ -114,9 +130,7 @@ export function Page({ path }: { path: string }) {
                 start={{ title: p.name, parts: [single], wires: [] }}
               />
               <div>
-                <div className="drawing">
-                  <SymbolView p={single} />
-                </div>
+                <Drawing p={single} name={p.name} />
                 <strong>{p.rating}</strong>
                 {reference(key).map((s, i) => (
                   <section key={i}>

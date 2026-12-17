@@ -342,7 +342,7 @@ export class Engine {
               -g *
               scale *
               (k === 'wave'
-                ? 5 *
+                ? (p.peak ?? 5) *
                   (p.mode === 'square'
                     ? s.phase < 0.5
                       ? 1
@@ -366,11 +366,14 @@ export class Engine {
             i = g * ((l / dt) * s.i - s.omega * ke);
           } else if (sp.category === 'Meters') {
             const amp = k === 'amp' || p.mode === 'A';
-            g = amp
-              ? 1 / (c.ideal ? 0.00001 : C.shunt)
-              : c.ideal
+            g =
+              p.mode === 'OFF'
                 ? 1e-12
-                : 1 / (k === 'volt' ? C.range * C.analog : C.dmm);
+                : amp
+                  ? 1 / (c.ideal ? 0.00001 : C.shunt)
+                  : c.ideal
+                    ? 1e-12
+                    : 1 / (k === 'volt' ? C.range * C.analog : C.dmm);
             if (p.mode === 'Ω') {
               i = this.powered.has(a) || this.powered.has(b) ? 0 : -0.000001;
               g = 1e-10;
@@ -557,7 +560,7 @@ export class Engine {
       }
       if (k === 'probe') v = x[a];
       let amp = k === 'amp' || p.mode === 'A';
-      s.read = amp ? i : v;
+      s.read = p.mode === 'OFF' ? 0 : amp ? i : v;
       if (p.mode === 'Ω') {
         s.read = Math.abs(v * 1e6);
         if (this.powered.has(a) || this.powered.has(b))

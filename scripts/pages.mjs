@@ -29,6 +29,10 @@ for (let width of [1440, 390]) {
         baseURL,
         viewport: { width, height: width === 390 ? 844 : 900 }
       });
+      // Share images show the bench, not the first-visit welcome card.
+      await page.addInitScript(() =>
+        localStorage.setItem('voltbench-welcomed', '1')
+      );
       page.on('pageerror', (e) =>
         console.log('ERROR', page.url(), e.message.slice(0, 130))
       );

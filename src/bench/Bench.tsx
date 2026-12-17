@@ -7,6 +7,7 @@ import { useRef, useState, useEffect, type ReactNode } from 'react';
 import {
   Box,
   CircuitBoard,
+  LayoutGrid,
   Settings2,
   Share2,
   Search,
@@ -39,7 +40,9 @@ import {
   Table2,
   Download,
   Upload,
-  Link2
+  Link2,
+  Cable,
+  Check
 } from 'lucide-react';
 import {
   config as C,
@@ -51,12 +54,16 @@ import {
   initial,
   fmt,
   e12,
+  footprint,
   type Circuit,
   type Item
 } from './config';
 import type { Frame } from './engine';
 import { Scene, type View } from './Scene';
 import type { Options } from './render';
+import { ribbons } from './route';
+import { placeOf, settle, tidy } from './schematic';
+export const welcomed = 'voltbench-welcomed';
 export function Header({ action }: { action?: (s: string) => void }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
   const [open, toggle] = useState(false);
@@ -148,6 +155,27 @@ export function Bench({
     [minimized, minimize] = useState(false),
     [overOpen, expand] = useState(false);
   const [done, completed] = useState(false);
+  // First visit to the home page: a short welcome that stays dismissed.
+  const home =
+    useRouterState({ select: (s) => s.location.pathname }) === '/' &&
+    !solo &&
+    !lab;
+  const [welcome, greet] = useState(true);
+  useEffect(() => {
+    if (localStorage.getItem(welcomed)) greet(false);
+  }, []);
+  function dismiss() {
+    greet(false);
+    localStorage.setItem(welcomed, '1');
+  }
+  const total = lab ? lab.steps.length + 1 : 1,
+    finished = !!lab && answer >= 0 && stage >= lab.steps.length,
+    progress = answer < 0 ? 0 : 1 + Math.min(stage, total - 1);
+  useEffect(() => {
+    document
+      .querySelector('.lab .now, .lab .summary')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [stage, answer]);
   const samples = useRef<Frame[]>([]),
     loaded = useRef(false);
   useEffect(() => {
@@ -333,6 +361,10 @@ export function Bench({
           )}
         {['clock', 'wave'].includes(k) &&
           slider('Frequency (Hz)', p.v, 0.5, k === 'clock' ? 1000 : 60, 0.5, v)}
+        {k === 'wave' &&
+          slider('Amplitude (V peak)', p.peak ?? 5, 0.5, 5, 0.1, (peak) =>
+            update(p, { peak })
+          )}
         {k === 'clock' && (
           <div className="actions">
             <button onClick={() => play(!run)}>{run ? 'Pause' : 'Run'}</button>
@@ -341,7 +373,7 @@ export function Bench({
         )}
         {['wave', 'dmm'].includes(k) && (
           <div className="tabs">
-            {(k === 'wave' ? ['sine', 'square'] : ['V', 'A', 'Ω']).map(
+            {(k === 'wave' ? ['sine', 'square'] : ['V', 'A', 'Ω', 'OFF']).map(
               (mode, i) => (
                 <button
                   key={mode}
@@ -394,7 +426,18 @@ export function Bench({
           <button onClick={() => flip(p)}>Reverse leads</button>
         )}
         <div className="actions">
-          {icon('Rotate', () => update(p, { r: p.r + 90 }), <RotateCw />)}
+          {icon(
+            'Rotate',
+            () =>
+              flat
+                ? redraw(p, {
+                    sr:
+                      placeOf(settle(c).parts.find((q) => q.id === p.id)!).r +
+                      90
+                  })
+                : update(p, { r: p.r + 90 }),
+            <RotateCw />
+          )}
           {icon('Duplicate', () => add(p.k, p.x + 3, p.z, p), <Copy />)}
           {icon('Delete', remove, <Trash2 />)}
           {icon('X-ray part', () => see(xray ? '' : sel), <ScanLine />)}
@@ -410,6 +453,15 @@ export function Bench({
             <button onClick={() => pin(sel + '.' + i)}>{label}</button>
             {choosePin(sel + '.' + i)}
           </div>
+        ))}
+        {ribbons(c, p.id).map((r) => (
+          <button
+            key={r.group + r.to}
+            className="ribbon"
+            onClick={() => ribbon(r.pairs)}
+          >
+            <Cable /> Ribbon {r.group} to {r.to}
+          </button>
         ))}
         <a className="library" href={'/parts/' + k}>
           Part reference <ArrowUpRight />
@@ -442,6 +494,14 @@ export function Bench({
   function update(p: Item, a: Partial<Item>) {
     edit({ ...c, parts: c.parts.map((q) => (q === p ? { ...p, ...a } : q)) });
   }
+  // Schematic edits first pin every part to its current sheet position.
+  function redraw(p: Item, a: Partial<Item>) {
+    const s = settle(c);
+    edit({
+      ...s,
+      parts: s.parts.map((q) => (q.id === p.id ? { ...q, ...a } : q))
+    });
+  }
   function undo() {
     if (history.length) {
       clear();
@@ -466,16 +526,44 @@ export function Bench({
     if (catalog[k].category === 'Meters' && x === 0 && z === 0) z = -1.64;
     let j = 1;
     while (c.parts.some((p) => p.id === catalog[k].ref + j)) j++;
-    if (c.parts.some((p) => Math.hypot(p.x - x, p.z - z) < 2.7)) {
-      searchSlot: for (let b of [-4.9, 4.9, 0, -9, 9, -14, 14])
-        for (let a of [0, -5, 5, -10, 10, -15, 15])
-          if (!c.parts.some((p) => Math.hypot(p.x - a, p.z - b) < 3.7)) {
-            x = a;
-            z = b;
-            break searchSlot;
-          }
-    }
-    let p = { ...(copy || item(k, '', x, z)), id: catalog[k].ref + j, x, z };
+    // Search outward for a spot where the footprints keep a lead's width apart.
+    const half = (q: { k: string; r: number }) => {
+      const [hx, hz] = footprint(q.k);
+      return Math.round(q.r / 90) % 2 ? [hz, hx] : [hx, hz];
+    };
+    const [nx, nz] = half({ k, r: copy?.r || 0 }),
+      free = (a: number, b: number) =>
+        !c.parts.some((p) => {
+          const [px, pz] = half(p);
+          return (
+            Math.abs(p.x - a) < px + nx + 0.9 &&
+            Math.abs(p.z - b) < pz + nz + 0.9
+          );
+        });
+    if (!free(x, z))
+      search: for (let ring = 1; ring < 40; ring++)
+        for (let i = -ring; i <= ring; i++)
+          for (const [a, b] of [
+            [i, -ring],
+            [i, ring],
+            [-ring, i],
+            [ring, i]
+          ])
+            if (free(x + a * 1.2, z + b * 1.2)) {
+              x += a * 1.2;
+              z += b * 1.2;
+              break search;
+            }
+    // A copy gets its own place on the schematic sheet.
+    let p: Item = {
+      ...(copy || item(k, '', x, z)),
+      id: catalog[k].ref + j,
+      x,
+      z,
+      sx: undefined,
+      sz: undefined,
+      sr: undefined
+    };
     let wires = c.wires;
     if (insert >= 0 && catalog[k].pins.length === 2) {
       const w = wires[insert];
@@ -530,6 +618,20 @@ export function Bench({
       wires: c.wires.filter(
         (w, i) => i !== wi && ![w.a, w.b].some((t) => t.split('.')[0] === sel)
       )
+    });
+    clear();
+  }
+  // One flat cable joins every pair of matching terminals.
+  function ribbon(pairs: [string, string][]) {
+    const g = Math.max(-1, ...c.wires.map((w) => w.g ?? -1)) + 1,
+      same = (w: Circuit['wires'][number], [a, b]: [string, string]) =>
+        (w.a === a && w.b === b) || (w.a === b && w.b === a);
+    edit({
+      ...c,
+      wires: [
+        ...c.wires.filter((w) => !pairs.some((q) => same(w, q))),
+        ...pairs.map(([a, b]) => ({ a, b, c: 0, g }))
+      ]
     });
     clear();
   }
@@ -690,7 +792,14 @@ export function Bench({
           iec={iec}
           choose={choose}
           pin={pin}
-          move={(p, x, z) => update(p, { x, z })}
+          move={(p, x, z) =>
+            flat
+              ? redraw(p, {
+                  sx: Math.round(x * 2) / 2,
+                  sz: Math.round(z * 2) / 2
+                })
+              : update(p, { x, z })
+          }
           wire={(i) => {
             clear();
             setWi(i);
@@ -810,11 +919,20 @@ export function Bench({
                   {n}
                 </button>
               ))}
+              {flat && (
+                <button
+                  title="Snap symbols to the grid and straighten wires"
+                  onClick={() => edit(tidy(c))}
+                >
+                  <LayoutGrid />
+                  Tidy
+                </button>
+              )}
             </div>
             <aside
               className={
                 'panel overlays ' +
-                (overOpen ? 'shown' : '') +
+                (overOpen ? 'shown' : lab ? 'tucked' : '') +
                 (active || from || wire || tool ? ' covered' : '')
               }
             >
@@ -962,51 +1080,127 @@ export function Bench({
             <SlidersHorizontal />
           </button>
         )}
-        {lab && (
-          <aside className={'panel lab ' + (minimized ? 'mini' : '')}>
+        {home && welcome && (
+          <section className="panel welcome" aria-labelledby="welcome">
             <div className="row">
-              <h2>{lab.name}</h2>
-              {icon(
-                'Lab steps',
-                () => minimize(!minimized),
-                minimized ? <Plus /> : <Minus />
-              )}
+              <h2 id="welcome">
+                <img src="/logo.svg" width="28" height="28" alt="" />
+                {C.name}
+              </h2>
+              {icon('Close', dismiss, <X />)}
+            </div>
+            <p>
+              Voltbench is a 3D electronics workbench in your browser: build
+              real circuits from batteries, bulbs, transistors and logic chips,
+              watch the current flow and look inside every part.
+            </p>
+            <div className="choices">
+              <a className="primary" href="/labs/1" onClick={dismiss}>
+                <Play /> Start lab 1
+              </a>
+              <button onClick={dismiss}>
+                <Plus /> Build freely
+              </button>
+              <a href="/gallery" onClick={dismiss}>
+                <LayoutGrid /> Browse the gallery
+              </a>
+            </div>
+          </section>
+        )}
+        {lab && (
+          <aside
+            className={'panel lab ' + (minimized ? 'mini' : '')}
+            aria-label="Lab steps"
+          >
+            <div className="row">
+              <small>
+                Lab {lesson! + 1} of {labs.length} · {progress}/{total}
+              </small>
+              <span className="row">
+                {icon(
+                  overOpen ? 'Hide overlays' : 'Overlays',
+                  () => {
+                    clear();
+                    expand(!overOpen);
+                  },
+                  <SlidersHorizontal />
+                )}
+                {icon(
+                  minimized ? 'Show lab steps' : 'Hide lab steps',
+                  () => minimize(!minimized),
+                  minimized ? <Plus /> : <Minus />
+                )}
+              </span>
+            </div>
+            <h2>{lab.name}</h2>
+            <div className="meter" aria-hidden>
+              <i style={{ width: (progress / total) * 100 + '%' }} />
             </div>
             {!minimized && (
               <>
                 <p>{lab.goal}</p>
-                {answer < 0 ? (
-                  <>
-                    <strong>{lab.question}</strong>
-                    {lab.choices.map((a, j) => (
-                      <button
-                        key={j}
-                        onClick={() => {
-                          predict(j);
-                          play(true);
-                        }}
+                <ol className="steps">
+                  <li
+                    className={answer < 0 ? 'now' : 'done'}
+                    aria-current={answer < 0 ? 'step' : undefined}
+                  >
+                    <b>{answer < 0 ? 1 : <Check />}</b>
+                    <div>
+                      <strong>Predict: {lab.question}</strong>
+                      {answer < 0 ? (
+                        lab.choices.map((a, j) => (
+                          <button
+                            key={j}
+                            onClick={() => {
+                              predict(j);
+                              play(true);
+                            }}
+                          >
+                            {a} <ChevronRight />
+                          </button>
+                        ))
+                      ) : (
+                        <p>
+                          You said “{lab.choices[answer]}”.{' '}
+                          {answer === lab.answer
+                            ? 'Correct. '
+                            : 'The answer is “' +
+                              lab.choices[lab.answer] +
+                              '”. '}
+                          {lab.why}
+                        </p>
+                      )}
+                    </div>
+                  </li>
+                  {lab.steps.map(([t], i) => {
+                    const state =
+                      answer < 0 || i > stage ? '' : i < stage ? 'done' : 'now';
+                    return (
+                      <li
+                        className={state}
+                        key={t}
+                        aria-current={state === 'now' ? 'step' : undefined}
                       >
-                        {a} <ChevronRight />
-                      </button>
-                    ))}
-                  </>
-                ) : (
-                  <>
-                    <p>
-                      {answer === lab.answer
-                        ? 'Correct. '
-                        : 'Prediction checked. '}
-                      {lab.why}
-                    </p>
-                    {lab.steps.map(([t], i) => (
-                      <p className={i === stage ? 'now' : ''} key={t}>
-                        {i < stage ? '✓' : i + 1 + '.'} {t}
-                      </p>
-                    ))}
-                    {stage === lab.steps.length && (
-                      <a href="/labs">Completed · All labs →</a>
+                        <b>{state === 'done' ? <Check /> : i + 2}</b>
+                        <span>{t}</span>
+                      </li>
+                    );
+                  })}
+                </ol>
+                {finished && (
+                  <div className="summary">
+                    <h3>Lab complete</h3>
+                    <p>{lab.recap}</p>
+                    {labs[lesson! + 1] ? (
+                      <a href={'/labs/' + (lesson! + 2)}>
+                        Next: {labs[lesson! + 1].name} <ChevronRight />
+                      </a>
+                    ) : (
+                      <a href="/labs">
+                        All labs <ChevronRight />
+                      </a>
                     )}
-                  </>
+                  </div>
                 )}
                 <button onClick={resetAll}>
                   <RotateCcw />
@@ -1086,6 +1280,19 @@ export function Bench({
                   </button>
                 ))}
                 <button onClick={remove}>Remove wire</button>
+                {wire.g !== undefined && (
+                  <button
+                    onClick={() => {
+                      edit({
+                        ...c,
+                        wires: c.wires.filter((w) => w.g !== wire.g)
+                      });
+                      clear();
+                    }}
+                  >
+                    <Cable /> Remove ribbon
+                  </button>
+                )}
               </>
             )}
             {from && (
@@ -1294,8 +1501,17 @@ const inside: Record<string, string> = {
   bulb: 'Tungsten coil and support wires. The filament cools as current falls.',
   motor:
     'Permanent magnets flank copper windings. Brushes touch the split commutator.',
-  diode: 'P and N regions surround a bias-dependent depletion layer.',
-  npn: 'Electrons cross a thin P base between N regions.',
+  lamp: 'Tungsten coil and support wires. The filament cools as current falls.',
+  diode:
+    'P and N regions meet at a depletion layer that narrows with forward bias.',
+  zener:
+    'A heavily doped junction that breaks down at 5.1 V in reverse and holds that voltage.',
+  npn: 'Electrons cross a thin P base between N regions. A small base current controls them.',
+  pnp: 'Holes cross a thin N base between P regions. A small base current controls them.',
   nand: 'Parallel P-channel pair above a series N-channel pair. Green devices conduct.',
+  nor: 'Series P-channel pair above a parallel N-channel pair. Green devices conduct.',
+  and: 'A CMOS NAND followed by an inverter. Green devices conduct.',
+  or: 'A CMOS NOR followed by an inverter. Green devices conduct.',
+  xor: 'Four NAND gates. Each wire shows its logic level.',
   not: 'Complementary transistor pair. Green marks conduction.'
 };

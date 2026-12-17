@@ -338,7 +338,7 @@ test('every lab step is reachable on the solution circuit', () => {
         i === 13 && j === 0
           ? 0.32
           : i === 13 && j === 1
-            ? 0.1
+            ? 4.6
             : i === 7
               ? 0.12
               : i === 9

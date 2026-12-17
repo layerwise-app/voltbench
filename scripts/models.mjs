@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { catalog, keys, model, pins } from '../src/bench/config.ts';
+import { catalog, keys, model, pins, layout } from '../src/bench/config.ts';
 import { NodeIO } from '@gltf-transform/core';
 import { meshopt } from '@gltf-transform/functions';
 import {
@@ -13,7 +13,13 @@ import { MeshoptEncoder, MeshoptSimplifier } from 'meshoptimizer';
 const dir = mkdtempSync(join(tmpdir(), 'volt-'));
 const list = keys
   .filter((k) => !process.argv[2] || process.argv.includes(k))
-  .map((k) => ({ ...catalog[k], k, m: model(k), pos: pins(k) }));
+  .map((k) => ({
+    ...catalog[k],
+    k,
+    m: model(k),
+    pos: pins(k),
+    lay: layout(k)
+  }));
 writeFileSync(join(dir, 'list.json'), JSON.stringify(list));
 execFileSync(
   process.env.BLENDER ||

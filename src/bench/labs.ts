@@ -15,6 +15,37 @@ export type Lab = {
   answer: number;
   steps: Step[];
   why: string;
+  recap: string;
+};
+const recaps: Record<string, string> = {
+  'First circuit':
+    'A lamp only glows while charge has a complete loop from + back to −. You saw about 0.29 A flow, drop to zero the moment the switch opened, and the filament heat past 2,400 K once the loop closed again.',
+  Measuring:
+    'An ammeter goes in series and reads the current through the loop; a voltmeter goes in parallel and reads the drop across one part. Put an ammeter straight across a source and its tiny resistance makes a short that blows its fuse.',
+  'Ohm’s law':
+    'A resistor keeps V ÷ I fixed: 1 V gave 10 mA and 3 V gave 30 mA, so R = 100 Ω. A filament’s resistance climbs as it heats, so its I–V curve bends over.',
+  'Series and parallel':
+    'In series two lamps share the battery voltage, about 1.2 V each, and glow dimly. In parallel each lamp gets the full terminal voltage, and one broken filament leaves the other lit.',
+  'Kirchhoff’s laws':
+    'Current into a junction equals current out, so the source current was the sum of the two branches. Around any closed loop the voltage drops add up to the source, 5 V here.',
+  'Internal resistance':
+    'Every cell has a little resistance inside it. Drawing current loses I × r inside the cell, so the terminal voltage sagged below 1.6 V under load and recovered when the load was removed.',
+  'Diodes and LEDs':
+    'An LED conducts one way only, and past its knee voltage its current rises steeply. The series resistor sets the current: about 14 mA at first, less with 470 Ω, and none when the LED is reversed.',
+  Rectifying:
+    'The diode passes only the positive half of each wave. The capacitor charges on every peak and feeds the load in between, so a larger capacitor leaves less ripple.',
+  'Transistor switch':
+    'A small base current controls a much larger collector current. In darkness the light sensor’s resistance rises, more current reaches the base, and the lamp drew over 40 mA.',
+  Motors:
+    'A spinning motor makes a back voltage that opposes the supply, so it draws the most current at stall. Extra load slowed the rotor, and the flyback diode protects the driver when the winding is switched off.',
+  'Logic gates':
+    'A NAND output is low only when both inputs are high. An unconnected CMOS input floats at an unknown level, so a pull-down resistor is used to hold it at a clean 0.',
+  'A gate from transistors':
+    'Two transistors in parallel pulling one output down make a NOR gate: either input high pulls Y low. CMOS NAND puts its pull-down transistors in series, so both must conduct.',
+  'Adding in binary':
+    '1 + 1 = 10 in binary: the XOR gives the sum bit 0 and the AND gives the carry 1. A full adder chains two half adders and an OR so it can add a carry-in too.',
+  Counting:
+    'A D flip-flop with Q̅ fed back to D toggles on each rising edge, halving the clock frequency. Counters chain this, a decoder drives the 7-segment display, and a bouncing switch adds extra counts until it is debounced.'
 };
 function lab(
   name: string,
@@ -26,7 +57,17 @@ function lab(
   why: string,
   ...steps: Step[]
 ): Lab {
-  return { name, goal, start, question, choices, answer, steps, why };
+  return {
+    name,
+    goal,
+    start,
+    question,
+    choices,
+    answer,
+    steps,
+    why,
+    recap: recaps[name] || why
+  };
 }
 const graph: Step = [
   'Open Graph and inspect the trace.',
@@ -279,8 +320,8 @@ export const labs = [
     'Each rising edge captures the opposite bit. The decade circuit detects ten and resets. Switch bounce can produce extra edges.',
     ['Watch Q rise on a clock edge.', (f) => f.readings.F?.v > 4],
     [
-      'Wait for the 555 to clock the display to 1.',
-      (f) => f.readings.L?.num === 1,
+      'Watch the 555 count the display up to 9. The ribbon carries a–g from decoder to display.',
+      (f) => f.readings.L?.num === 9,
       a.decimal
     ],
     [

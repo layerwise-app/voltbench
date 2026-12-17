@@ -162,7 +162,7 @@ export const catalog: Record<string, Spec> = {
     'Sources',
     'V',
     2,
-    '0.5–60 Hz · 5 V peak',
+    '0.5–60 Hz · 0.5–5 V peak',
     '+ −',
     -1,
     0,
@@ -306,8 +306,13 @@ export type Item = {
   debounce?: boolean;
   spin?: number;
   repair?: number;
+  peak?: number;
+  sx?: number;
+  sz?: number;
+  sr?: number;
 };
-export type Wire = { a: string; b: string; c: number };
+// Wires that share g are drawn as one flat ribbon cable.
+export type Wire = { a: string; b: string; c: number; g?: number };
 export type Circuit = {
   title: string;
   parts: Item[];
@@ -348,20 +353,218 @@ export const e12 = [10, 12, 15, 18, 22, 27, 33, 39, 47, 56, 68, 82]
   .flatMap((n) => [1, 10, 100, 1000, 10000].map((f) => f * n))
   .concat(1e6)
   .sort((a, b) => a - b);
+// Panel layout shared by the Blender script, the renderer and the router.
+// Units are scene units (10 mm). x is right, z is toward the viewer.
+export type Feature = { x: number; z: number; id: string };
+export type Layout = {
+  w: number;
+  h: number;
+  y: number;
+  mask: string;
+  title: string;
+  sub: string;
+  term: number[][];
+  leds: (Feature & { c: string })[];
+  knobs: (Feature & { r: number; label: string })[];
+  screens: (Feature & { w: number; h: number; c: string })[];
+  keys: (Feature & { w: number; h: number; label: string })[];
+  lever?: number[];
+  cap?: number[];
+  digit?: number[];
+  chip?: number[];
+  deck: number;
+};
+export const pitch = 0.8;
+const families: Record<string, string> = {
+  input: '#1d4c8c',
+  button: '#1d4c8c',
+  clock: '#1d4c8c',
+  flip: '#4d3784',
+  count: '#4d3784',
+  bcd: '#1f2226',
+  display: '#1f2226',
+  timer: '#8e2b22'
+};
+const titles: Record<string, [string, string]> = {
+  input: ['LOGIC SWITCH', ''],
+  button: ['PUSH BUTTON', ''],
+  clock: ['CLOCK', 'square wave'],
+  and: ['AND', '74HC08'],
+  or: ['OR', '74HC32'],
+  nand: ['NAND', '74HC00'],
+  nor: ['NOR', '74HC02'],
+  xor: ['XOR', '74HC86'],
+  not: ['NOT', '74HC04'],
+  flip: ['D FLIP-FLOP', '74HC74'],
+  count: ['4-BIT COUNTER', '74HC161'],
+  bcd: ['BCD DECODER', '74HC4511'],
+  display: ['7-SEGMENT', 'common cathode'],
+  timer: ['555 TIMER', 'NE555']
+};
+export function layout(k: string): Layout | undefined {
+  const s = catalog[k],
+    m = model(k);
+  if (m === 'board') {
+    const ins = s.inputs,
+      outs = s.pins.length - ins,
+      small = ['input', 'button'].includes(k),
+      w = small ? 4.6 : k === 'clock' ? 5.4 : k === 'timer' ? 6.4 : 5.6,
+      h = Math.max(3.6, Math.max(ins, outs) * pitch + 1.9),
+      y = 0.86,
+      tx = w / 2 - 0.55,
+      zc = k === 'clock' ? 0.35 : 0.15;
+    const row = (j: number, n: number) => zc + (j - (n - 1) / 2) * pitch;
+    // The 555 keeps DIS beside +5 so the timing resistor clears OUT.
+    const order = k === 'timer' ? [0, 2, 1, 3] : [0, 1, 2, 3, 4, 5, 6];
+    const term = s.pins.map((_, i) =>
+      i < ins ? [-tx, y, row(i, ins)] : [tx, y, row(order[i - ins], outs)]
+    );
+    const leds: Layout['leds'] =
+      k === 'display' || k === 'bcd'
+        ? []
+        : s.pins.slice(ins).map((_, j) => ({
+            x: tx - 1.32,
+            z: row(j, outs),
+            id: 'o' + j,
+            c: k === 'count' && j === 4 ? '#ffb21e' : '#ff2a1a'
+          }));
+    if (k === 'timer')
+      leds.splice(0, leds.length, {
+        x: tx - 1.62,
+        z: row(2, outs),
+        id: 'o0',
+        c: '#ff2a1a'
+      });
+    leds.push({ x: -w / 2 + 0.42, z: -h / 2 + 0.42, id: 'pwr', c: '#2fe05a' });
+    return {
+      w,
+      h,
+      y,
+      mask: families[k] || '#15704f',
+      title: titles[k][0],
+      sub: titles[k][1],
+      term,
+      leds,
+      knobs:
+        k === 'clock'
+          ? [{ x: -1.6, z: 0.3, r: 0.52, id: 'f', label: 'FREQ' }]
+          : [],
+      screens:
+        k === 'clock'
+          ? [{ x: 0.4, z: -0.42, w: 2.1, h: 0.66, id: 'f', c: '#ff3a1c' }]
+          : [],
+      keys: [],
+      lever: k === 'input' ? [-0.75, zc] : undefined,
+      cap: k === 'button' ? [-0.75, zc] : undefined,
+      digit: k === 'display' ? [0.75, zc, 2.7, 4.6] : undefined,
+      chip: k === 'timer' ? [-0.2, zc + 0.05] : undefined,
+      deck: 0.262
+    };
+  }
+  if (k === 'supply' || k === 'wave') {
+    const w = 5.8,
+      h = 4.4,
+      y = 1.62,
+      supply = k === 'supply';
+    return {
+      w,
+      h,
+      y,
+      mask: supply ? '#2c3137' : '#24405c',
+      title: supply ? 'DC POWER SUPPLY' : 'SIGNAL GENERATOR',
+      sub: supply ? '0–15 V · 0–2 A' : '0.5–60 Hz · 0.5–5 V',
+      term: supply
+        ? [
+            [-0.75, y, 1.48],
+            [0.75, y, 1.48]
+          ]
+        : [
+            [-1.4, y, 1.55],
+            [0.1, y, 1.55]
+          ],
+      leds: supply
+        ? [
+            { x: -0.42, z: 0.12, id: 'cv', c: '#2fe05a' },
+            { x: 0.42, z: 0.12, id: 'cc', c: '#ff2a1a' }
+          ]
+        : [],
+      knobs: supply
+        ? [
+            { x: -1.85, z: 0.36, r: 0.52, id: 'v', label: 'VOLTAGE' },
+            { x: 1.85, z: 0.36, r: 0.52, id: 'i', label: 'CURRENT' }
+          ]
+        : [
+            { x: 1.88, z: -0.88, r: 0.46, id: 'f', label: 'FREQUENCY' },
+            { x: 1.88, z: 0.92, r: 0.46, id: 'a', label: 'AMPLITUDE' }
+          ],
+      screens: supply
+        ? [
+            { x: -1.3, z: -0.95, w: 2.3, h: 0.86, id: 'v', c: '#ff3a1c' },
+            { x: 1.3, z: -0.95, w: 2.3, h: 0.86, id: 'i', c: '#3cf06a' }
+          ]
+        : [{ x: -0.95, z: -0.9, w: 3.3, h: 0.9, id: 'f', c: '#45e8ff' }],
+      keys: supply
+        ? []
+        : [
+            { x: -1.85, z: 0.38, w: 1.3, h: 0.6, id: 'sine', label: 'SINE' },
+            { x: -0.38, z: 0.38, w: 1.3, h: 0.6, id: 'square', label: 'SQUARE' }
+          ],
+      deck: 1.342
+    };
+  }
+  if (k === 'dmm')
+    return {
+      w: 3.65,
+      h: 4.6,
+      y: 0.5,
+      mask: '#1a1c1f',
+      title: '',
+      sub: '',
+      term: [
+        [-0.65, 0.5, 2],
+        [0.65, 0.5, 2]
+      ],
+      leds: [],
+      knobs: [{ x: 0, z: 0.62, r: 0.62, id: 'dial', label: '' }],
+      screens: [{ x: 0, z: -1.28, w: 2.7, h: 0.96, id: 'dmm', c: '#1b1d18' }],
+      keys: [],
+      deck: 1.112
+    };
+}
+// Footprint half-extents used for routing and spacing.
+export function footprint(k: string): [number, number] {
+  const l = layout(k);
+  if (l) return [l.w / 2, l.h / 2];
+  const sizes: Record<string, [number, number]> = {
+    pack: [1.75, 3.31],
+    aa: [0.97, 3.31],
+    nine: [1.33, 2.22],
+    bulb: [2.08, 1.56],
+    switch: [2.24, 1.08],
+    spdt: [2.24, 1.08],
+    resistor: [1.08, 0.38],
+    led: [0.7, 0.7],
+    diode: [1.0, 0.37],
+    zener: [1.0, 0.37],
+    fuse: [1.0, 0.37],
+    npn: [0.74, 0.5],
+    motor: [1.25, 1.25],
+    volt: [1.83, 2.3],
+    probe: [0.3, 1.75]
+  };
+  return sizes[k] || sizes[model(k)] || [0.8, 0.8];
+}
+// Matching terminal groups a ribbon cable can join in one action.
+export const ports: Record<string, Record<string, number[]>> = {
+  count: { 'Q0–Q3': [2, 3, 4, 5] },
+  bcd: { 'Q0–Q3': [0, 1, 2, 3], 'a–g': [4, 5, 6, 7, 8, 9, 10] },
+  display: { 'a–g': [0, 1, 2, 3, 4, 5, 6] }
+};
 export function pins(k: string): number[][] {
   let s = catalog[k],
-    m = model(k);
-  if (m === 'board')
-    return s.pins.map((_, i) => {
-      let a = i < s.inputs;
-      return [
-        a ? -1.85 : 1.85,
-        0.57,
-        ((a ? i : i - s.inputs) -
-          ((a ? s.inputs : s.pins.length - s.inputs) - 1) / 2) *
-          0.55
-      ];
-    });
+    m = model(k),
+    l = layout(k);
+  if (l) return l.term;
   if (k === 'pack' || k === 'aa')
     return [
       [0, 0.64, 2.99],

@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type RefObject } from 'react';
-import { catalog, model, fmt, type Item } from './config';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { catalog, model, fmt, footprint, type Item } from './config';
 import type { Options, start } from './render';
-import { SymbolView } from './Symbol';
+import { extent, sheet } from './schematic';
+import { markup } from './sketch';
 export type View = Awaited<ReturnType<typeof start>>;
 export function Scene({
   o,
@@ -62,6 +63,11 @@ export function Scene({
   >(undefined);
   const touches = useRef(new Map<number, number[]>()),
     pinch = useRef(0);
+  // The schematic sheet, drawn once per circuit and kept in step with the
+  // camera by the renderer.
+  const drawing = o.flat ? sheet(o.c) : undefined,
+    art = useMemo(() => (drawing ? markup(drawing, iec) : ''), [drawing, iec]);
+  const spot = (p: Item) => drawing?.places.get(p.id);
   function coords(e: React.PointerEvent) {
     const r = canvas.current!.getBoundingClientRect();
     return [e.clientX - r.x, e.clientY - r.y] as const;
@@ -173,8 +179,9 @@ export function Scene({
           if (tap) choose(d.p);
           else if (!o.solo) {
             let from = api.current.world(d.a, d.b),
-              to = api.current.world(a, b);
-            move(d.p, d.p.x + to.x - from.x, d.p.z + to.z - from.z);
+              to = api.current.world(a, b),
+              at = spot(d.p) || d.p;
+            move(d.p, at.x + to.x - from.x, at.z + to.z - from.z);
           }
         } else if (tap) {
           let target = document
@@ -185,6 +192,14 @@ export function Scene({
       }}
     >
       <canvas ref={canvas} aria-hidden />
+      {drawing && !status && (
+        <svg
+          className={'sheet' + (o.over.includes('Values') ? ' values' : '')}
+          aria-hidden
+        >
+          <g id="sheet" dangerouslySetInnerHTML={{ __html: art }} />
+        </svg>
+      )}
       <div className="sr">{summary(o)}</div>
       {status && <div className="loading">{status}</div>}
       {!status &&
@@ -194,11 +209,13 @@ export function Scene({
             f = o.f?.readings[p.id],
             v = f?.v || 0,
             i = f?.i || 0;
+          // While a part is X-rayed the close-up hides other parts' readouts.
           const read =
-            s.category === 'Meters' ||
-            k === 'supply' ||
-            k === 'display' ||
-            (k === 'motor' && !!f?.omega);
+              (!o.xray || o.xray === p.id) &&
+              (['volt', 'amp', 'probe'].includes(k) ||
+                (k === 'motor' && !!f?.omega && o.xray !== p.id)),
+            at = spot(p),
+            [fx, fz] = at ? extent(k, at.r) : footprint(k);
           return (
             <div key={p.id}>
               <button
@@ -225,72 +242,47 @@ export function Scene({
                 onKeyDown={(e) => {
                   if (!e.altKey && e.key.startsWith('Arrow')) {
                     e.preventDefault();
+                    const step = at ? 0.5 : 1,
+                      from = at || p;
                     move(
                       p,
-                      p.x +
-                        Number(e.key === 'ArrowRight') -
-                        Number(e.key === 'ArrowLeft'),
-                      p.z +
-                        Number(e.key === 'ArrowDown') -
-                        Number(e.key === 'ArrowUp')
+                      from.x +
+                        step *
+                          (Number(e.key === 'ArrowRight') -
+                            Number(e.key === 'ArrowLeft')),
+                      from.z +
+                        step *
+                          (Number(e.key === 'ArrowDown') -
+                            Number(e.key === 'ArrowUp'))
                     );
                   }
                 }}
               >
                 <span
                   style={{
-                    rotate: 'calc(var(--az) - ' + p.r + 'deg)',
+                    rotate: at ? '0deg' : 'calc(var(--az) - ' + p.r + 'deg)',
                     width:
-                      'calc(var(--u) * ' + (k === 'pack' ? 3.5 : 3.65) + ')',
+                      'calc(var(--u) * ' +
+                      (at ? fx * 2 + 0.4 : Math.max(fx * 2 - 0.3, 1.6)) +
+                      ')',
                     height:
                       'calc(var(--u) * ' +
-                      (k === 'pack' || k === 'aa'
-                        ? 6
-                        : k === 'switch'
-                          ? 2
-                          : 3.75) +
+                      (at ? fz * 2 + 0.4 : Math.max(fz * 2 - 0.3, 1.6)) +
                       ')'
                   }}
                 >
-                  {!o.flat && model(k) === 'board' && (
-                    <b className={'io ' + (f?.v && f.v > 3.5 ? 'high' : '')}>
-                      {k === 'count'
-                        ? f?.num
-                        : k === 'clock'
-                          ? p.v + ' Hz'
-                          : k === 'display'
-                            ? ''
-                            : (f?.v || 0) > 3.5
-                              ? '1'
-                              : '0'}
-                    </b>
-                  )}
-                  {o.flat && <SymbolView p={p} iec={iec} />}
                   {!o.flat && read && (
                     <b className={'read ' + k}>
-                      {f?.failed ? (
-                        'FUSE'
-                      ) : k === 'display' ? (
-                        <Display bits={f?.bits || []} />
-                      ) : k === 'probe' ? (
-                        o.f?.states[p.id + '.0']
-                      ) : k === 'motor' ? (
-                        Math.round(((f?.omega || 0) * 30) / Math.PI) + ' rpm'
-                      ) : k === 'supply' ? (
-                        v.toFixed(1) + ' V ' + (f?.cc ? 'CC' : '')
-                      ) : f?.warning ? (
-                        '⚠'
-                      ) : p.mode === 'Ω' ? (
-                        f?.read && f.read > 2e6 ? (
-                          'OL'
-                        ) : (
-                          fmt(f?.read || 0, 'Ω')
-                        )
-                      ) : (
-                        (f?.read || 0).toFixed(k === 'volt' ? 1 : 2) +
-                        ' ' +
-                        (k === 'amp' || p.mode === 'A' ? 'A' : 'V')
-                      )}
+                      {f?.failed
+                        ? 'FUSE'
+                        : k === 'probe'
+                          ? o.f?.states[p.id + '.0']
+                          : k === 'motor'
+                            ? Math.round(((f?.omega || 0) * 30) / Math.PI) +
+                              ' rpm'
+                            : (f?.read || 0).toFixed(k === 'volt' ? 1 : 2) +
+                              ' ' +
+                              (k === 'amp' ? 'A' : 'V')}
                     </b>
                   )}
                   {model(k) === 'volt' && !o.flat && (
@@ -346,8 +338,7 @@ export function Scene({
                     <span>{fmt(i, 'A')}</span>
                     <span>{fmt(i * v, 'W')}</span>
                   </>
-                ) : o.flat ||
-                  o.selected === p.id ||
+                ) : (o.selected === p.id && !o.flat) ||
                   f?.failed ||
                   (f?.warning && !o.solo) ? (
                   <>
@@ -394,32 +385,6 @@ export function Scene({
     </div>
   );
 }
-function Display({ bits }: { bits: boolean[] }) {
-  return (
-    <svg viewBox="0 0 60 100" width="100%">
-      {[
-        '10 5 50 5',
-        '53 8 53 46',
-        '53 53 53 92',
-        '10 95 50 95',
-        '7 53 7 92',
-        '7 8 7 46',
-        '10 50 50 50'
-      ].map((s, j) => {
-        let [x1, y1, x2, y2] = s.split(' ');
-        return (
-          <line
-            key={j}
-            {...{ x1, y1, x2, y2 }}
-            strokeWidth={6}
-            stroke={bits[j] ? '#ff3912' : '#412523'}
-          />
-        );
-      })}
-    </svg>
-  );
-}
-
 function summary({ c, f }: Options) {
   const sets = new Map<string, number>();
   for (let p of c.parts)
