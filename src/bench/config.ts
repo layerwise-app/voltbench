@@ -320,6 +320,8 @@ export type Circuit = {
   light?: number;
   ideal?: boolean;
   drain?: number;
+  // Scope traces to open with, as part id and quantity: 'V.v', 'R.i'.
+  scope?: string[];
 };
 export function item(
   k: string,
@@ -594,7 +596,32 @@ export function pins(k: string): number[][] {
     [0, 0.46, 1.22]
   ].slice(0, s.pins.length);
 }
+// The smallest change a bench instrument resolves. Anything below reads 0,
+// so solver leakage (gmin) never shows up as a reading.
+const resolution: Record<string, number> = { V: 1e-4, A: 1e-7, W: 1e-8 };
+export const resolve = (n: number, u: string) =>
+  Math.abs(n) < (resolution[u] ?? 0) ? 0 : n;
+// Round half away from zero like a meter display and never show −0. The
+// value is first held to 6 significant digits, as a meter's converter
+// would, so solver residue (2.4999996 mA) reads as the 2.5 mA it is.
+export function fixed(n: number, d: number) {
+  const m = 10 ** d,
+    a = +Math.abs(n).toPrecision(6),
+    r = (Math.sign(n) * Math.round(a * m + 1e-9)) / m;
+  return (r || 0).toFixed(d);
+}
+// What a part reads: sources report the current they deliver and the power
+// they supply as positive numbers; loads report what they take.
+export function shown(k: string, r?: { v?: number; i?: number }) {
+  const v = resolve(r?.v || 0, 'V'),
+    i = resolve(
+      (catalog[k]?.category === 'Sources' ? -1 : 1) * (r?.i || 0),
+      'A'
+    );
+  return { v, i, w: resolve(v * i, 'W') };
+}
 export function fmt(n: number, u: string, d = 2) {
+  n = resolve(n, u);
   let a = Math.abs(n),
     [f, p] =
       a >= 1e6
@@ -608,5 +635,5 @@ export function fmt(n: number, u: string, d = 2) {
               : a >= 1e-6
                 ? ([1e-6, 'µ'] as const)
                 : ([1e-9, 'n'] as const);
-  return +(n / f).toFixed(d) + ' ' + p + u;
+  return (+fixed(n / f, d) || 0) + ' ' + p + u;
 }

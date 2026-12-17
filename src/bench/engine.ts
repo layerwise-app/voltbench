@@ -127,6 +127,9 @@ function state(p: Item) {
 export type Reading = ReturnType<typeof state>;
 export type Frame = {
   edges?: Record<string, number[][]>;
+  // Scope samples [time, value] per channel and each channel's period.
+  scope?: Record<string, number[][]>;
+  periods?: Record<string, number>;
   time: number;
   readings: Record<string, Reading>;
   volts: Record<string, number>;

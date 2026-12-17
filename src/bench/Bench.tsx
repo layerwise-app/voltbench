@@ -53,6 +53,7 @@ import {
   keys,
   initial,
   fmt,
+  shown,
   e12,
   footprint,
   type Circuit,
@@ -176,6 +177,13 @@ export function Bench({
       .querySelector('.lab .now, .lab .summary')
       ?.scrollIntoView({ block: 'nearest' });
   }, [stage, answer]);
+  // Scope samples per channel and the last scope request, resent to a
+  // fresh worker.
+  const scopes = useRef<Record<string, number[][]>>({}),
+    scoping = useRef<{ scope: string[]; every: number }>({
+      scope: [],
+      every: 0
+    });
   const samples = useRef<Frame[]>([]),
     loaded = useRef(false);
   useEffect(() => {
@@ -185,9 +193,11 @@ export function Bench({
         index = new URLSearchParams(location.search).get('example');
       let saved = localStorage.getItem('voltbench');
       if (hash) origin.current = decode(hash);
-      else if (index !== null && examples[+index])
+      else if (index !== null && examples[+index]) {
         origin.current = examples[+index];
-      else if (saved && location.pathname === '/bench')
+        // An example that names scope traces opens with the scope showing.
+        if (origin.current.scope) open('Graph');
+      } else if (saved && location.pathname === '/bench')
         origin.current = parse(saved);
       set(origin.current);
     } catch {
@@ -300,7 +310,8 @@ export function Bench({
       <>
         {r && (
           <p>
-            {fmt(r.v, 'V')} · {fmt(r.i, 'A')} · {fmt(r.v * r.i, 'W')}
+            {fmt(shown(k, r).v, 'V')} · {fmt(shown(k, r).i, 'A')} ·{' '}
+            {fmt(shown(k, r).w, 'W')}
           </p>
         )}
         {r?.warning && <p className="warn">{r.warning}</p>}
@@ -690,10 +701,21 @@ export function Bench({
       { type: 'module' }
     ));
     samples.current = [];
+    scopes.current = {};
+    w.postMessage(scoping.current);
     w.onmessage = (e) => {
       const a = samples.current;
       a.push(e.data);
       while (a.length > 1 && a[0].time < e.data.time - 10) a.shift();
+      for (const [k, pts] of Object.entries((e.data as Frame).scope || {})) {
+        const line = (scopes.current[k] ||= []);
+        if (line.length && pts[0] && pts[0][0] < line[line.length - 1][0])
+          line.length = 0;
+        line.push(...pts);
+        let cut = 0;
+        while (cut < line.length && line[cut][0] < e.data.time - 10.5) cut++;
+        line.splice(0, Math.max(cut, line.length - 8000));
+      }
       frame(e.data);
     };
     const visibility = () =>
@@ -874,7 +896,8 @@ export function Bench({
                 <BookOpen /> Parts library <ChevronRight />
               </button>
             </aside>
-            {!lab && (
+            {/* An X-ray close-up on a phone uses the chips' room. */}
+            {!lab && !xray && (
               <div className="quick mobile">
                 {[
                   'Current',
@@ -1327,6 +1350,11 @@ export function Bench({
                 <Graph
                   {...{ c, f, active, select, run, play, step }}
                   history={samples.current}
+                  data={scopes.current}
+                  listen={(scope, every) => {
+                    scoping.current = { scope, every };
+                    worker.current?.postMessage(scoping.current);
+                  }}
                   watch={(watch) => worker.current?.postMessage({ watch })}
                 />
                 <button onClick={() => activate('Truth table')}>

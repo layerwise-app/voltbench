@@ -9,7 +9,7 @@ import {
   parse
 } from '../src/bench/circuits.ts';
 import { labs } from '../src/bench/labs.ts';
-import { route } from '../src/bench/route.ts';
+import { route, shadow, terminal } from '../src/bench/route.ts';
 import {
   extent,
   pinAt,
@@ -84,31 +84,195 @@ test('a ribbon joins matching terminals as one cable', () => {
     );
 });
 
-test('bench wires never pass over a part', () => {
-  for (const q of all) {
-    const routed = route(q);
+// Every bench a student sees: the gallery examples, each lab's starting
+// bench and every bench a lab swaps in at a later step.
+const benches = [
+  ...examples.map((q) => ['Example “' + q.title + '”', q]),
+  ...labs.flatMap((l, i) => [
+    ['Lab ' + (i + 1) + ' ' + l.name + ' start', l.start],
+    ...l.steps
+      .map((s, j) => [
+        'Lab ' + (i + 1) + ' ' + l.name + ' step ' + (j + 2),
+        s[2]
+      ])
+      .filter((b) => b[1])
+  ]),
+  ...Object.entries(stages).map(([k, q]) => ['Stage ' + k, q]),
+  ['Transistor NOR', nor]
+];
+const half = (p) => {
+  const [hx, hz] = footprint(p.k);
+  return Math.round(p.r / 90) % 2 ? [hz, hx] : [hx, hz];
+};
+// Points every 0.05 units along a polyline.
+function samples(pts) {
+  const out = [];
+  for (let k = 1; k < pts.length; k++) {
+    const [a, b] = [pts[k - 1], pts[k]],
+      n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.05));
+    for (let s = k > 1 ? 1 : 0; s <= n; s++)
+      out.push([
+        a[0] + ((b[0] - a[0]) * s) / n,
+        a[1] + ((b[1] - a[1]) * s) / n
+      ]);
+  }
+  return out;
+}
+const within = (r, [x, z]) =>
+  x > r[0] + 0.05 && x < r[1] - 0.05 && z > r[2] + 0.05 && z < r[3] - 0.05;
+// First part the polyline enters: its footprint, or the mat a tall part
+// hides on screen at the default camera. A lead may leave a terminal on the
+// back of an opaque part behind that part until it first comes out from
+// behind; glass, LED domes and the motor's fan never hide a lead.
+const clear = new Set([
+  'bulb',
+  'lamp',
+  'red',
+  'green',
+  'yellow',
+  'blue',
+  'white',
+  'motor'
+]);
+function crossing(parts, pts, ends = []) {
+  const rects = parts.map((p) => {
+    const [ex, ez] = half(p);
+    return [p, [p.x - ex, p.x + ex, p.z - ez, p.z + ez], shadow(p)];
+  });
+  const all = samples(pts),
+    free = all.map(() => new Set());
+  for (const [e, from] of ends) {
+    const h = shadow(e.p);
+    if (!h || clear.has(e.p.k) || e.t.dir[1] > -0.5) continue;
+    const order = from ? all.map((_, i) => all.length - 1 - i) : all.keys();
+    for (const i of order) {
+      if (!within(h, all[i])) break;
+      free[i].add(e.p);
+    }
+  }
+  for (const [i, pt] of all.entries())
+    for (const [p, f, h] of rects) {
+      if (within(f, pt)) return p.id;
+      if (h && within(h, pt) && !free[i].has(p))
+        return p.id + ' (seen behind it)';
+    }
+  return '';
+}
+for (const [name, q] of benches)
+  test(name + ': no lead, probe or cable crosses a part', () => {
+    const routed = route(q),
+      byId = new Map(q.parts.map((p) => [p.id, p])),
+      end = (t) => {
+        const [id, j] = t.split('.');
+        return { p: byId.get(id), t: terminal(byId.get(id), +j) };
+      };
     routed.forEach((r, i) => {
       const w = q.wires[i],
-        ends = [w.a, w.b].map((t) => t.split('.')[0]);
-      const pts = [r.a, ...r.via, r.b];
-      for (const p of q.parts) {
-        if (ends.includes(p.id)) continue;
-        const [hx, hz] = footprint(p.k),
-          turned = Math.round(p.r / 90) % 2,
-          [ex, ez] = turned ? [hz, hx] : [hx, hz];
+        label = `${w.a}–${w.b}`,
+        [ea, eb] = [end(w.a), end(w.b)],
+        others = q.parts.filter((p) => p !== ea.p && p !== eb.p);
+      if (r.pen) {
+        // The cable avoids everything; the pen leaves its part outward.
+        const hit = crossing(q.parts, [r.a, ...r.via, r.b]);
+        assert(!hit, `${label}: probe cable crosses ${hit}`);
+        const target = [ea, eb].find(
+          (e) =>
+            Math.hypot(e.t.at[0] - r.pen.at[0], e.t.at[1] - r.pen.at[1]) < 1e-9
+        );
+        const out =
+          target.t.dir[0] * r.pen.dir[0] + target.t.dir[1] * r.pen.dir[1];
+        assert(out > 0.3, `${label}: probe pen points into its part`);
+        const from = Math.max(0, target.t.edge) / out + 0.1;
+        const pen = crossing(q.parts, [
+          [
+            r.pen.at[0] + r.pen.dir[0] * from,
+            r.pen.at[1] + r.pen.dir[1] * from
+          ],
+          r.b
+        ]);
+        assert(!pen, `${label}: probe pen lies across ${pen}`);
+        return;
+      }
+      if (!r.a[0] && !r.a[1] && !r.via.length) return;
+      if (r.direct) {
+        const hit = crossing(others, [ea.t.at, eb.t.at]);
+        assert(!hit, `${label}: straight lead crosses ${hit}`);
+        assert(
+          ea.t.dir[0] * (eb.t.at[0] - ea.t.at[0]) +
+            ea.t.dir[1] * (eb.t.at[1] - ea.t.at[1]) >
+            0,
+          `${label}: straight lead leaves the back of ${ea.p.id}`
+        );
+        return;
+      }
+      const hit = r.size
+        ? crossing(q.parts, [r.a, ...r.via, r.b])
+        : crossing(
+            q.parts,
+            [r.a, ...r.via, r.b],
+            [
+              [ea, 0],
+              [eb, 1]
+            ]
+          );
+      assert(!hit, `${label}: lead crosses ${hit}`);
+      if (!r.size)
+        for (const [e, x] of [
+          [ea, r.a],
+          [eb, r.b]
+        ]) {
+          const stub = crossing(
+            q.parts.filter((p) => p !== e.p),
+            [e.t.at, x]
+          );
+          assert(!stub, `${label}: lead leaves ${e.p.id} across ${stub}`);
+        }
+    });
+  });
+
+// Distance from point p to segment a–b.
+const gap = (p, a, b) => {
+  const dx = b[0] - a[0],
+    dz = b[1] - a[1],
+    l = dx * dx + dz * dz,
+    t = l
+      ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dz) / l))
+      : 0;
+  return Math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dz);
+};
+for (const [name, q] of benches)
+  test(name + ': no lead runs over a pin of another net', () => {
+    const byId = new Map(q.parts.map((p) => [p.id, p])),
+      at = (t) => terminal(byId.get(t.split('.')[0]), +t.split('.')[1]).at;
+    const up = new Map(),
+      net = (t) => (up.has(t) && up.get(t) !== t ? net(up.get(t)) : t);
+    for (const w of q.wires)
+      if (net(w.a) !== net(w.b)) up.set(net(w.a), net(w.b));
+    // Pins that stand out of their part, where a passing lead would seem to
+    // join them.
+    const bare = q.parts.flatMap((p) =>
+      catalog[p.k].pins
+        .map((_, j) => [p.id + '.' + j, terminal(p, j)])
+        .filter(([, t]) => t.edge <= 0)
+    );
+    route(q).forEach((r, i) => {
+      const w = q.wires[i];
+      if (r.size) return;
+      const pts = r.pen
+        ? [r.a, ...r.via, r.b]
+        : r.direct
+          ? [at(w.a), at(w.b)]
+          : [at(w.a), r.a, ...r.via, r.b, at(w.b)];
+      for (const [id, t] of bare) {
+        if (net(id) === net(w.a)) continue;
         for (let k = 1; k < pts.length; k++)
-          for (let t = 0; t <= 1; t += 0.05) {
-            const x = pts[k - 1][0] + (pts[k][0] - pts[k - 1][0]) * t,
-              z = pts[k - 1][1] + (pts[k][1] - pts[k - 1][1]) * t;
-            assert(
-              Math.abs(x - p.x) > ex - 0.05 || Math.abs(z - p.z) > ez - 0.05,
-              `${q.title}: wire ${w.a}–${w.b} crosses ${p.id}`
-            );
-          }
+          assert(
+            gap(t.at, pts[k - 1], pts[k]) >= 0.45,
+            `${w.a}–${w.b} runs over ${id}`
+          );
       }
     });
-  }
-});
+  });
 
 test('schematics route on the grid around symbols', () => {
   for (const q of all) {

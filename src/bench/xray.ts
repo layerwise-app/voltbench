@@ -476,7 +476,12 @@ function rename(s: Plan, out: number[]): Plan {
       ...s.wires.map((w) => ({ ...w, node: node(w.node) })),
       { pts: [s.pull[0].pts.at(-1)!, out], node: 'Y' }
     ],
-    pull: s.pull.map((r) => ({ ...r, node: 'Y', pts: [...r.pts, out] }))
+    // Pull-ups run on to the output; pull-downs start from it.
+    pull: s.pull.map((r) => ({
+      ...r,
+      node: 'Y',
+      pts: r.up ? [...r.pts, out] : [out, ...r.pts]
+    }))
   };
 }
 // AND and OR add an inverter after the first stage.
@@ -616,9 +621,21 @@ function gate(p: Item): Cutaway {
   const at = (x: number, y: number) =>
     new V((x - W / 2) * unit, 0.02, (y - H / 2) * unit);
   const glows = new Map<string, T.Sprite>();
+  // A soft round glow that stays inside the device box, so the labels
+  // beside it read in every input state.
+  const halo = canvas(64, 64),
+    fade = halo.c.createRadialGradient(32, 32, 0, 32, 32, 32);
+  fade.addColorStop(0, '#fff');
+  fade.addColorStop(0.55, '#ffffff66');
+  fade.addColorStop(1, '#fff0');
+  halo.c.fillStyle = fade;
+  halo.c.fillRect(0, 0, 64, 64);
+  const soft = tex(halo.el);
+  textures.push(soft);
   for (const d of pl.devices) {
     const g = new T.Sprite(
       new T.SpriteMaterial({
+        map: soft,
         color: '#41ff7a',
         transparent: true,
         opacity: 0,
@@ -628,7 +645,7 @@ function gate(p: Item): Cutaway {
     );
     g.renderOrder = 9;
     g.position.copy(at(d.x, d.y)).setY(0.05);
-    g.scale.setScalar(0.55);
+    g.scale.setScalar(110 * unit);
     plate.add(g);
     glows.set(d.id, g);
   }
@@ -741,13 +758,18 @@ function gate(p: Item): Cutaway {
           c.stroke();
         }
         text(d.gate, d.x - 84, d.y, 36, c.strokeStyle as string, 'right');
-        text(d.id, d.x + 46, d.y - 17, 34, '#eef5ee', 'left');
+        // Name and state sit outside the box, clear of the glow.
+        text(d.id, d.x + 60, d.y - 17, 34, '#eef5ee', 'left');
+        c.fillStyle = '#0d1f1c';
+        c.beginPath();
+        c.roundRect(d.x + 54, d.y + 2, 62, 34, 8);
+        c.fill();
         text(
           lit ? 'on' : 'off',
-          d.x + 46,
+          d.x + 60,
           d.y + 19,
           28,
-          lit ? '#7dffa6' : '#8b9895',
+          lit ? '#7dffa6' : '#a9b6b2',
           'left',
           mono
         );

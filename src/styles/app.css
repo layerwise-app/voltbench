@@ -250,22 +250,13 @@ canvas {
 }
 .read {
   position: absolute;
+  left: 0;
+  top: 0;
   font:
     calc(0.29 * var(--u)) DSEG,
     var(--mono);
-  top: 18%;
   background: #dfe3d3;
   color: black;
-}
-/* Analog meters show the value on the body, clear of the needle pivot. */
-.read.volt,
-.read.amp {
-  top: 72%;
-}
-.read.display {
-  top: 11%;
-  width: calc(var(--u) * 1.6);
-  background: #222;
 }
 .needle {
   position: absolute;
@@ -564,6 +555,49 @@ input[type='range'] {
   gap: 2px;
   margin: 10px 0;
   font-size: 12px;
+}
+/* Scope traces: a swatch, part, quantity and remove button per row. */
+.traces {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0;
+}
+.trace,
+.scopebar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.trace i {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+}
+.trace select {
+  min-width: 0;
+  width: auto;
+  flex: 0 0 96px;
+}
+.trace select:first-of-type {
+  flex: 1 1 0;
+}
+.trace button {
+  padding: 4px 9px;
+  font-size: 16px;
+}
+.scopebar select {
+  width: auto;
+}
+.scopebar {
+  justify-content: space-between;
+}
+.inspector .scopebar label {
+  padding: 0;
+  flex-wrap: nowrap;
+}
+.graph .axis {
+  stroke: #ffffff33;
 }
 .graph {
   width: 100%;
@@ -914,15 +948,17 @@ td {
     height: 43px;
     padding: 0 12px;
   }
+  /* The sheet floats above the Run/Pause bar so it stays reachable. */
   .inspector,
   .inspector.wide {
     top: auto;
-    bottom: 0;
-    left: 0;
-    right: 0;
-    width: 100%;
-    max-height: 39%;
-    border-radius: 16px 16px 0 0;
+    bottom: 84px;
+    left: 8px;
+    right: 8px;
+    width: auto;
+    max-height: calc(39% + 10px);
+    border-radius: 16px;
+    box-shadow: 0 6px 26px #021e1b47;
   }
   .lab {
     top: 64px;
@@ -1023,14 +1059,58 @@ footer a:last-child {
 .shelf a:hover {
   background: var(--tile);
 }
-.miniatures {
-  display: flex;
+/* Gallery: each example's bench as a card. */
+.cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 22px;
 }
-.miniatures img {
-  width: 78px;
-  height: 57px;
-  object-fit: contain;
-  margin-right: -10px;
+.card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  border: 1px solid var(--edge);
+  border-radius: 14px;
+  overflow: hidden;
+  background: #fff;
+  transition: box-shadow 0.15s;
+}
+.card:hover {
+  box-shadow: 0 6px 22px #0b2a2522;
+}
+.card img {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 3 / 2;
+  object-fit: cover;
+  background: #23473b;
+}
+.card div {
+  padding: 14px 16px 16px;
+}
+.card h2 {
+  font-size: 17px;
+}
+.card p {
+  font-size: 14px;
+  margin-bottom: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.card small {
+  font: 12px var(--mono);
+  color: #636b63;
+}
+@media (max-width: 900px) {
+  .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .cards {
+    grid-template-columns: 1fr;
+  }
 }
 .shelf {
   display: grid;
@@ -1202,16 +1282,10 @@ footer {
 .read.amp,
 .read.volt {
   font: calc(0.22 * var(--u)) var(--mono);
-  top: 47%;
   padding: 1px 5px;
-}
-.read.dmm,
-.read.supply {
-  top: 19%;
 }
 .read.probe,
 .read.motor {
-  top: 86%;
   font: calc(0.27 * var(--u)) var(--mono);
 }
 .overlays .row button {

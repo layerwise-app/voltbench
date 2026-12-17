@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react';
-import { catalog, fmt, model, type Circuit, type Item } from './config';
+import { catalog, fmt, model, shown, type Circuit, type Item } from './config';
 import { junction, type Frame } from './engine';
 export function trace(p: Item) {
   let k = p.k,
@@ -27,6 +27,14 @@ export function trace(p: Item) {
     return [x, i];
   });
 }
+// Scope traces: up to four channels, each a part's voltage or current.
+const palette = [
+  ['#81e7ff', 'cyan'],
+  ['#ffce57', 'gold'],
+  ['#ff8fb8', 'pink'],
+  ['#9cf07c', 'green']
+];
+const windows = [0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10];
 export function Graph({
   c,
   f,
@@ -36,9 +44,12 @@ export function Graph({
   play,
   step,
   history,
+  data,
+  listen,
   watch
 }: {
   watch: (w: number[]) => void;
+  listen: (channels: string[], every: number) => void;
   c: Circuit;
   f?: Frame;
   active?: Item;
@@ -47,25 +58,48 @@ export function Graph({
   play: (b: boolean) => void;
   step: () => void;
   history: Frame[];
+  data: Record<string, number[][]>;
 }) {
   const [mode, set] = useState('Scope'),
-    [wires, show] = useState([0]);
+    [wires, show] = useState([0]),
+    // Traces follow the selected part until the circuit names its own or
+    // they are edited here.
+    [own, choose] = useState<string[] | null>(c.scope ?? null),
+    [manual, pick] = useState(0),
+    [auto, fit] = useState(10);
   let p = active || c.parts[0],
-    reading = f?.readings[p?.id],
     curve = mode === 'I–V',
     digital = mode === 'Logic analyzer';
+  const ids = new Set(c.parts.map((q) => q.id)),
+    channels = (own ?? (p ? [p.id + '.v', p.id + '.i'] : [])).filter((k) =>
+      ids.has(k.split('.')[0])
+    ),
+    span = manual || auto;
+  useEffect(() => choose(c.scope ?? null), [c.scope?.join()]);
   useEffect(() => {
     watch(mode === 'Logic analyzer' ? wires : []);
     return () => watch([]);
   }, [mode, wires]);
-  const span = Math.min(
+  useEffect(() => {
+    listen(mode === 'Scope' ? channels : [], span / 320);
+  }, [mode, channels.join(), span]);
+  useEffect(() => () => listen([], 0), []);
+  // Auto: about four periods of the fastest signal on screen.
+  useEffect(() => {
+    const ps = channels.map((k) => f?.periods?.[k] || 0).filter((t) => t > 0),
+      want = ps.length
+        ? Math.min(10, Math.max(0.004, 4 * Math.min(...ps)))
+        : 10;
+    if (Math.abs(want - auto) > auto * 0.15) fit(want);
+  }, [f]);
+  const ticks = Math.min(
     10,
     6 / (c.parts.find((p) => p.k === 'clock')?.v || 0.6)
   );
   function timing(id: string) {
     let t = f?.time || 0;
     let data = history
-      .filter((q) => q.time >= t - span - 0.1)
+      .filter((q) => q.time >= t - ticks - 0.1)
       .flatMap(
         (q) => q.edges?.[id] || [[q.time, q.states[id] === 'High' ? 1 : 0]]
       );
@@ -74,7 +108,7 @@ export function Graph({
         .map(
           ([u, n], i) =>
             (i ? 'H' : 'M') +
-            (320 + (320 * (u - t)) / span) +
+            (320 + (320 * (u - t)) / ticks) +
             (i ? 'V' : ' ') +
             (30 - 25 * n)
         )
@@ -82,27 +116,43 @@ export function Graph({
     );
   }
   if (!p) return <p>Add a part to plot it.</p>;
-  let points = curve
-    ? trace(p)
-    : history.map((q) => [
-        q.time - (f?.time || 0) + 10,
-        q.readings[p.id]?.i || 0,
-        q.readings[p.id]?.v || 0
-      ]);
-  let range = (j: number) =>
-    Math.max(1e-9, ...points.map((a) => Math.abs(a[j])));
-  const path = (j: number) => {
-    let mx = curve ? range(0) : 10,
-      my = range(j);
-    return points
-      .map(([x, ...a]) =>
-        [
-          (x / mx) * 320,
-          curve ? 174 - (156 * a[j - 1]) / my : 90 - (78 * a[j - 1]) / my
-        ].join(',')
+  const kind = (k: string) => c.parts.find((q) => q.id === k.split('.')[0])!.k,
+    unit = (k: string) => (k.endsWith('.i') ? 'A' : 'V');
+  // Sources plot the current they deliver, like every other readout.
+  const sign = (k: string) =>
+    unit(k) === 'A' && catalog[kind(k)].category === 'Sources' ? -1 : 1;
+  const now = f?.time || 0,
+    from = now - span,
+    lines = channels.map((k) => {
+      const a = (data[k] || []).filter(([t]) => t >= from - span / 320),
+        every = Math.max(1, Math.ceil(a.length / 640));
+      return a
+        .filter((_, i) => i % every === 0 || i === a.length - 1)
+        .map(([t, v]) => [t, sign(k) * v]);
+    });
+  const range = (u: string) =>
+    Math.max(
+      u === 'A' ? 1e-6 : 1e-3,
+      ...channels.flatMap((k, j) =>
+        unit(k) === u ? lines[j].map((a) => Math.abs(a[1])) : []
       )
+    );
+  const units = [...new Set(channels.map(unit))];
+  const curvePath = () => {
+    let points = trace(p),
+      mx = Math.max(1e-9, ...points.map((a) => Math.abs(a[0]))),
+      my = Math.max(1e-9, ...points.map((a) => Math.abs(a[1])));
+    return points
+      .map(([x, y]) => [(x / mx) * 320, 174 - (156 * y) / my].join(','))
       .join(' ');
   };
+  const edit = (j: number, k?: string) => {
+    const next = channels.slice();
+    if (k === undefined) next.splice(j, 1);
+    else next[j] = k;
+    choose(next);
+  };
+  const name = (q: Item) => q.id + ' · ' + catalog[q.k].name;
   return (
     <>
       <div className="tabs">
@@ -118,7 +168,7 @@ export function Graph({
       </div>
       {digital ? (
         <>
-          <p>Window · {fmt(span, 's')}</p>
+          <p>Window · {fmt(ticks, 's')}</p>
           {c.wires.map((w, j) => (
             <label key={j}>
               <input
@@ -152,56 +202,150 @@ export function Graph({
               )
           )}
         </>
-      ) : (
+      ) : curve ? (
         <>
           <select
             value={p.id}
             aria-label="Graph part"
             onChange={(e) => select(e.target.value)}
           >
-            {c.parts.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.id} · {catalog[p.k].name}
+            {c.parts.map((q) => (
+              <option key={q.id} value={q.id}>
+                {name(q)}
               </option>
             ))}
           </select>
-          {curve &&
-          !['resistor', 'npn', 'bulb', 'diode', 'led'].includes(model(p.k)) ? (
+          {!['resistor', 'npn', 'bulb', 'diode', 'led'].includes(model(p.k)) ? (
             <p>Choose a resistor, bulb, diode, LED or transistor.</p>
           ) : (
             <>
               <svg viewBox="0 0 320 180" className="graph">
-                {[1, 2].slice(0, curve ? 1 : 2).map((j) => (
-                  <polyline
-                    key={j}
-                    points={path(j)}
-                    strokeWidth="2"
-                    fill="none"
-                    stroke={j === 1 ? '#ffce57' : '#81e7ff'}
-                  />
-                ))}
+                <polyline
+                  points={curvePath()}
+                  strokeWidth="2"
+                  fill="none"
+                  stroke="#ffce57"
+                />
               </svg>
               <p>
-                {curve
-                  ? '0 → ' +
-                    fmt(range(0), 'V') +
-                    (model(p.k) === 'npn' ? ' |VBE|' : '') +
-                    ' · peak ' +
-                    fmt(range(1), 'A')
-                  : '−10 s → now · ±' +
-                    fmt(range(2), 'V') +
-                    ' / ±' +
-                    fmt(range(1), 'A')}
+                {'0 → ' +
+                  fmt(Math.max(...trace(p).map((a) => a[0])), 'V') +
+                  (model(p.k) === 'npn' ? ' |VBE|' : '') +
+                  ' · peak ' +
+                  fmt(Math.max(...trace(p).map((a) => Math.abs(a[1]))), 'A')}
               </p>
-              {reading && !curve && (
-                <p>
-                  Voltage (cyan) {fmt(reading.v, 'V')}
-                  <br />
-                  Current (gold) {fmt(reading.i, 'A')}
-                </p>
-              )}
             </>
           )}
+        </>
+      ) : (
+        <>
+          <div className="traces">
+            {channels.map((k, j) => {
+              const [id, q] = k.split('.');
+              return (
+                <div className="trace" key={j}>
+                  <i style={{ background: palette[j][0] }} />
+                  <select
+                    value={id}
+                    aria-label={j ? 'Trace ' + (j + 1) + ' part' : 'Graph part'}
+                    onChange={(e) =>
+                      own
+                        ? edit(j, e.target.value + '.' + q)
+                        : select(e.target.value)
+                    }
+                  >
+                    {c.parts.map((q) => (
+                      <option key={q.id} value={q.id}>
+                        {name(q)}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={q}
+                    aria-label={'Trace ' + (j + 1) + ' quantity'}
+                    onChange={(e) => edit(j, id + '.' + e.target.value)}
+                  >
+                    <option value="v">Voltage</option>
+                    <option value="i">Current</option>
+                  </select>
+                  {channels.length > 1 && (
+                    <button
+                      aria-label={'Remove trace ' + (j + 1)}
+                      onClick={() => edit(j)}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            <div className="scopebar">
+              {channels.length < 4 && (
+                <button
+                  onClick={() =>
+                    choose([
+                      ...channels,
+                      (c.parts.find((q) => !channels.includes(q.id + '.v'))
+                        ?.id || p.id) + '.v'
+                    ])
+                  }
+                >
+                  Add trace
+                </button>
+              )}
+              <label className="window">
+                Time
+                <select
+                  value={manual}
+                  aria-label="Time window"
+                  onChange={(e) => pick(+e.target.value)}
+                >
+                  <option value={0}>Auto · {fmt(auto, 's')}</option>
+                  {windows.map((w) => (
+                    <option key={w} value={w}>
+                      {fmt(w, 's')}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </div>
+          <svg viewBox="0 0 320 180" className="graph">
+            <line x1="0" x2="320" y1="90" y2="90" className="axis" />
+            {lines.map((a, j) => (
+              <polyline
+                key={j}
+                points={a
+                  .map(([t, v]) =>
+                    [
+                      ((t - from) / span) * 320,
+                      90 - (78 * v) / range(unit(channels[j]))
+                    ].join(',')
+                  )
+                  .join(' ')}
+                strokeWidth="2"
+                fill="none"
+                stroke={palette[j][0]}
+              />
+            ))}
+          </svg>
+          <p>
+            −{fmt(span, 's')} → now ·{' '}
+            {units.map((u) => '±' + fmt(range(u), u)).join(' / ')}
+          </p>
+          <p>
+            {channels.map((k, j) => {
+              const [id, q] = k.split('.'),
+                r = shown(kind(k), f?.readings[id]);
+              return (
+                <span key={k + j}>
+                  {j > 0 && <br />}
+                  {id} {q === 'i' ? 'current' : 'voltage'} ({palette[j][1]}){' '}
+                  {fmt(q === 'i' ? r.i : r.v, unit(k))}
+                </span>
+              );
+            })}
+          </p>
         </>
       )}
       {!curve && (

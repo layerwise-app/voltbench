@@ -20,6 +20,7 @@
     "thumbnails": "node scripts/thumb.mjs",
     "fixtures": "node scripts/fixtures.mjs",
     "pages": "node scripts/pages.mjs",
+    "gallery": "node scripts/gallery.mjs",
     "interactions": "node scripts/interactions.mjs"
   },
   "dependencies": {

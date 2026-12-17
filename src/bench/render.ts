@@ -18,6 +18,9 @@ import {
   pins,
   layout,
   footprint,
+  fixed,
+  resolve,
+  shown,
   type Item,
   type Circuit
 } from './config';
@@ -120,18 +123,20 @@ function readout(p: Item, id: string, f?: Frame): [string, string, string] {
         ? [(r / 1e3).toFixed(r >= 1e5 ? 1 : 2), 'kΩ', note]
         : [r.toFixed(1), 'Ω', note];
     }
+    const q = resolve(r, mode);
     if (mode === 'A')
-      return Math.abs(r) < 0.1
-        ? [(r * 1000).toFixed(1), 'mA', note]
-        : [r.toFixed(3), 'A', note];
-    return Math.abs(r) < 1
-      ? [(r * 1000).toFixed(1), 'mV', note]
-      : [r.toFixed(2), 'V', note];
+      return Math.abs(q) < 0.1
+        ? [fixed(q * 1000, 1), 'mA', note]
+        : [fixed(q, 3), 'A', note];
+    return Math.abs(q) < 1
+      ? [fixed(q * 1000, 1), 'mV', note]
+      : [fixed(q, 2), 'V', note];
   }
   if (id === 'f')
     return [p.v < 10 ? p.v.toFixed(1) : String(Math.round(p.v)), 'Hz', ''];
-  if (id === 'v') return [(s?.v ?? 0).toFixed(2), 'V', ''];
-  if (id === 'i') return [Math.abs(s?.i ?? 0).toFixed(3), 'A', ''];
+  // The supply shows what it delivers, rounded like a real panel meter.
+  if (id === 'v') return [fixed(shown(p.k, s).v, 2), 'V', ''];
+  if (id === 'i') return [fixed(Math.abs(shown(p.k, s).i), 3), 'A', ''];
   return ['', '', ''];
 }
 const led: Record<string, string> = {
@@ -245,34 +250,56 @@ function paths(c: Circuit, flat: boolean) {
       j: number;
     }
   >();
+  const routes = route(c);
   for (let p of c.parts)
     if (['amp', 'volt', 'dmm'].includes(p.k))
       for (let j = 0; j < 2; j++) {
         const id = p.id + '.' + j,
           sign = j ? 1 : -1;
-        const connected = c.wires.find((w) => w.a === id || w.b === id);
+        const k = c.wires.findIndex((w) => w.a === id || w.b === id),
+          connected = c.wires[k],
+          pen = routes[k]?.pen;
         const tip = connected
           ? terminals[connected.a === id ? connected.b : connected.a]
               .clone()
               .add(new V(0, 0.16, 0))
           : pos(p, [sign * 2.35, 0.23, 0.46]);
-        const dir = connected
-          ? new V(sign * 0.53, 0.48, 0.94).normalize()
+        // A clipped pen points out of its part; its cable follows the route.
+        const dir = pen
+          ? new V(pen.dir[0] * 0.94, 0.48, pen.dir[1] * 0.94).normalize()
           : new V(0, 0, 1).applyAxisAngle(up, (p.r * pi) / 180);
         const end = tip.clone().addScaledVector(dir, 1.85),
-          start = pos(p, [sign * 0.65, 0.54, 2]);
-        const path = new T.CatmullRomCurve3([
-          start,
-          pos(p, [sign * 0.75, 0.38, 2.83]),
-          pos(p, [sign * 1.32, 0.2, 3.26]),
-          new V((start.x + end.x) * 0.5, 0.22, Math.max(end.z, start.z) + 1.64),
-          end.clone().addScaledVector(dir, 0.56),
-          end
-        ]);
+          start = pos(p, [sign * 0.65, 0.54, 2]),
+          plan = routes[k];
+        const path = new T.CatmullRomCurve3(
+          pen && plan
+            ? [
+                start,
+                pos(p, [sign * 0.75, 0.38, 2.83]),
+                new V(plan.a[0], 0.2, plan.a[1]),
+                ...plan.via.map(([x, z]) => new V(x, 0.16, z)),
+                new V(plan.b[0], 0.2, plan.b[1]),
+                end.clone().addScaledVector(dir, 0.56),
+                end
+              ]
+            : [
+                start,
+                pos(p, [sign * 0.75, 0.38, 2.83]),
+                pos(p, [sign * 1.32, 0.2, 3.26]),
+                new V(
+                  (start.x + end.x) * 0.5,
+                  0.22,
+                  Math.max(end.z, start.z) + 1.64
+                ),
+                end.clone().addScaledVector(dir, 0.56),
+                end
+              ],
+          false,
+          'centripetal'
+        );
         probes.set(id, { dir, tip, end, path, j });
         terminals[id] = connected ? end : tip;
       }
-  const routes = route(c);
   return {
     terminals,
     probes,
@@ -313,15 +340,7 @@ function paths(c: Circuit, flat: boolean) {
         );
       }
       // Leads leave each terminal outward before dropping to the mat.
-      const facing =
-        plan &&
-        (plan.b[0] - plan.a[0]) * (plan.a[0] - l.x) +
-          (plan.b[1] - plan.a[1]) * (plan.a[1] - l.z) >
-          -0.2 &&
-        (plan.a[0] - plan.b[0]) * (plan.b[0] - r.x) +
-          (plan.a[1] - plan.b[1]) * (plan.b[1] - r.z) >
-          -0.2;
-      if (plan && (plan.via.length || (facing && l.distanceTo(r) > 1.6))) {
+      if (plan && !plan.direct && (plan.a[0] || plan.a[1] || plan.via.length)) {
         const out = (v: T.Vector3, [x, z]: number[]) =>
           new V(
             v.x + (x - v.x) * 0.5,
@@ -574,16 +593,34 @@ export async function start(
       return ['input', 'button'].includes(p.k) && p.on ? 1 : 0;
     return s.out[j] ? 1 : 0;
   }
-  let samples: T.Vector3[][] = [];
+  let samples: T.Vector3[][] = [],
+    reach = [0, 0];
   function rebuild(o: Options) {
     clear();
     generation++;
     let token = generation;
     c = o.c;
+    // Switching views opens the new one fitted to the visible area.
+    if (flat !== o.flat) {
+      x = z = 0;
+      zoom = 1;
+    }
     flat = o.flat;
     floor.visible = !thumb;
     const { terminals, curves, probes, routes } = paths(c, flat);
     samples = curves.map((v) => v.getSpacedPoints(60));
+    // Leads that loop beyond the parts still belong in the frame.
+    reach = flat
+      ? [0, 0]
+      : samples
+          .flat()
+          .reduce(
+            (r, v) => [
+              Math.max(r[0], Math.abs(v.x)),
+              Math.max(r[1], Math.abs(v.z))
+            ],
+            [0, 0]
+          );
     const drawing = flat ? sheet(c) : undefined;
     if (drawing) {
       // Keep the SVG sheet registered with the camera and animate it.
@@ -809,7 +846,21 @@ export async function start(
             ? new V(spot.x, 0, spot.z)
             : pos(p, [0, lay ? lay.deck : m === 'bulb' ? 2.15 : 1, 0])
         );
-        place('tag' + p.id, below || pos(p, [0, 0, fz + 0.55]));
+        // Tags stay upright and sit on the camera side of the part, however
+        // the part is turned or the view orbits.
+        const d = rot - az,
+          toward = Math.abs(fx * Math.sin(d)) + Math.abs(fz * Math.cos(d)),
+          front = (n: number, y = 0) =>
+            new V(p.x + Math.sin(az) * n, y, p.z + Math.cos(az) * n);
+        place('tag' + p.id, below || front(toward + 0.55));
+        place(
+          'read' + p.id,
+          m === 'volt'
+            ? pos(p, [0, 1.25, 0.15])
+            : p.k === 'probe'
+              ? pos(p, [0, 0.6, 1.2])
+              : front(toward + 0.2, 0.3)
+        );
         s.pins.forEach((_, j) => {
           let id = p.id + '.' + j;
           place('pin' + id, terminals[id]);
@@ -1362,8 +1413,14 @@ export async function start(
       card = rect('.lab'),
       side = card && wide ? edge.right - card.left : 0,
       closeup = !wide && !flat && !!o.xray,
-      chips = closeup ? rect('.quick') : undefined,
-      drawer = closeup ? rect('.inspector') : undefined;
+      // On phones the schematic fills the band between the overlay chips
+      // and the zoom controls.
+      paperFit = !wide && flat && !o.solo,
+      // An open sheet on a phone leaves the circuit the band above it.
+      sheetUp = !wide && !!rect('.inspector')?.height,
+      chips = closeup || paperFit || sheetUp ? rect('.quick') : undefined,
+      drawer = !wide ? rect('.inspector') : undefined,
+      controls = paperFit ? rect('.camera') : undefined;
     const top = wide
         ? 0
         : Math.max(
@@ -1371,7 +1428,11 @@ export async function start(
             card ? card.bottom - edge.top - 50 : 0,
             chips?.height ? chips.bottom - edge.top : 0
           ),
-      bottom = drawer ? Math.max(0, edge.bottom - drawer.top) : 0;
+      bottom = Math.max(
+        0,
+        drawer?.height ? edge.bottom - drawer.top : 0,
+        controls?.height ? edge.bottom - controls.top + 6 : 0
+      );
     const target = flat ? pi / 2 - 0.0001 : tilt;
     view = reduced ? target : T.MathUtils.damp(view, target, 12, dt);
     let r = flat ? 0 : az;
@@ -1382,13 +1443,14 @@ export async function start(
       cx = paper ? (paper[0] + paper[2]) / 2 : 0,
       cz = paper ? (paper[1] + paper[3]) / 2 : 0;
     let bounds = paper
-      ? Math.max(12, paper[2] - paper[0] + 3)
+      ? Math.max(wide ? 12 : 6, paper[2] - paper[0] + (wide ? 3 : 1.2))
       : thumb
         ? Math.max(7.9, solo[0] * 2 + 1.2)
         : o.solo
           ? Math.max(8, solo[0] * 2 + 2)
           : Math.max(
               18,
+              reach[0] * 2 + 1.5,
               ...c.parts.map(
                 (p) => Math.abs(p.x) * 2 + footprint(p.k)[0] * 2 + 2.5
               )
@@ -1398,13 +1460,14 @@ export async function start(
         (w - (wide && !o.solo ? Math.max(410, 254 + side) : 0)) / bounds,
         (h - top - bottom) /
           (paper
-            ? Math.max(9, paper[3] - paper[1] + 3)
+            ? Math.max(wide ? 9 : 5, paper[3] - paper[1] + (wide ? 3 : 1.6))
             : thumb
               ? Math.max(7.9, solo[1] * 2 + 1.2)
               : o.solo
                 ? Math.max(8, solo[1] * 2 + 2)
                 : Math.max(
                     14,
+                    reach[1] * 2 + 1.5,
                     ...c.parts.map(
                       (p) => Math.abs(p.z) * 2 + footprint(p.k)[1] * 2 + 2.5
                     )
@@ -1474,8 +1537,10 @@ export async function start(
       tilt = clamp(tilt + b * 0.005, 0.18, 1.56);
     },
     pan(a: number, b: number) {
-      x -= (a * Math.cos(az) + b * Math.sin(az)) / scale;
-      z -= (b * Math.cos(az) - a * Math.sin(az)) / scale;
+      // The schematic is drawn unrotated, whatever the 3D view's orbit.
+      const r = flat ? 0 : az;
+      x -= (a * Math.cos(r) + b * Math.sin(r)) / scale;
+      z -= (b * Math.cos(r) - a * Math.sin(r)) / scale;
     },
     reset() {
       x = z = az = 0;

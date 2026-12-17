@@ -1,5 +1,5 @@
 // SVG drawing of the schematic sheet and its live state.
-import { catalog, fmt, model, type Item } from './config.ts';
+import { catalog, fixed, fmt, model, resolve, type Item } from './config.ts';
 import type { Frame } from './engine.ts';
 import {
   gates,
@@ -574,7 +574,7 @@ function reading(p: Item, f?: Frame) {
     if (mode === 'Ω') return p.id + ' ' + (r > 2e6 ? '0L' : fmt(r, 'Ω', 1));
     return p.id + ' ' + fmt(r, mode, 2);
   }
-  if (p.k === 'volt') return p.id + ' ' + r.toFixed(2) + ' V';
+  if (p.k === 'volt') return p.id + ' ' + fixed(resolve(r, 'V'), 2) + ' V';
   if (p.k === 'amp') return p.id + ' ' + fmt(r, 'A', 1);
   return '';
 }

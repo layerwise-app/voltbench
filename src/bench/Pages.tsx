@@ -4,7 +4,7 @@ import { Bench, Header } from './Bench';
 import { catalog, item, keys, config, type Item } from './config';
 import { labs } from './labs';
 import { reference } from './reference';
-import { examples } from './circuits';
+import { blurbs, examples, slug } from './circuits';
 import { figure } from './sketch';
 import { seo } from '~/utils/seo';
 import { siteUrl } from '~/lib/site';
@@ -175,23 +175,26 @@ export function Page({ path }: { path: string }) {
             ))}
           </div>
         )}
-        {path === '/gallery' &&
-          examples.map((e, i) => (
-            <a className="entry" key={e.title} href={'/bench?example=' + i}>
-              <div className="miniatures">
-                {e.parts.slice(0, 3).map((p) => (
-                  <img key={p.id} src={'/thumb/' + p.k + '.webp'} alt="" />
-                ))}
-              </div>
-              <div>
-                <h2>{e.title}</h2>
-                <p>
-                  {e.parts.length} parts · {e.wires.length} leads
-                </p>
-              </div>
-              <ArrowUpRight />
-            </a>
-          ))}
+        {path === '/gallery' && (
+          <div className="cards">
+            {examples.map((e, i) => (
+              <a className="card" key={e.title} href={'/bench?example=' + i}>
+                <img
+                  src={'/gallery/' + slug(e.title) + '.webp'}
+                  alt={e.title + ' on the work mat'}
+                  width="900"
+                  height="600"
+                  loading={i < 6 ? 'eager' : 'lazy'}
+                />
+                <div>
+                  <h2>{e.title}</h2>
+                  <p title={blurbs[e.title]}>{blurbs[e.title]}</p>
+                  <small>{e.parts.length} parts</small>
+                </div>
+              </a>
+            ))}
+          </div>
+        )}
         {path === '/about' && (
           <div className="copy">
             <p>

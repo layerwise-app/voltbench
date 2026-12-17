@@ -1,9 +1,28 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { catalog, model, fmt, footprint, type Item } from './config';
+import {
+  catalog,
+  model,
+  fmt,
+  fixed,
+  footprint,
+  resolve,
+  shown,
+  type Item
+} from './config';
 import type { Options, start } from './render';
 import { extent, sheet } from './schematic';
 import { markup } from './sketch';
 export type View = Awaited<ReturnType<typeof start>>;
+
+// Synthetic pointers (automation, some assistive tools) have no active
+// pointer to capture; the drag still works without capture.
+const capture = (e: React.PointerEvent<HTMLElement>) => {
+  try {
+    e.currentTarget.setPointerCapture(e.pointerId);
+  } catch {
+    /* nothing to capture */
+  }
+};
 export function Scene({
   o,
   api,
@@ -92,7 +111,7 @@ export function Scene({
           pinch.current = Math.hypot(x - a, y - b);
           drag.current = undefined;
           setLine(undefined);
-          e.currentTarget.setPointerCapture(e.pointerId);
+          capture(e);
           return;
         }
         drag.current = {
@@ -106,7 +125,7 @@ export function Scene({
         };
         if (drag.current.p && ['push', 'button'].includes(drag.current.p.k))
           press(drag.current.p, true);
-        e.currentTarget.setPointerCapture(e.pointerId);
+        capture(e);
       }}
       onPointerMove={(e) => {
         if (touches.current.size === 2) {
@@ -126,7 +145,7 @@ export function Scene({
         if (d.id) setLine([d.a, d.b, a, b]);
         else if (d.p && !o.solo) {
           if (Math.hypot(a - d.a, b - d.b) > 5) setLine([a, b, a, b]);
-        } else if (d.pan) api.current.pan(a - d.x, b - d.z);
+        } else if (d.pan || o.flat) api.current.pan(a - d.x, b - d.z);
         else api.current.orbit(a - d.x, b - d.z);
         d.x = a;
         d.z = b;
@@ -207,8 +226,7 @@ export function Scene({
           let k = p.k,
             s = catalog[k],
             f = o.f?.readings[p.id],
-            v = f?.v || 0,
-            i = f?.i || 0;
+            { v, i, w } = shown(k, f);
           // While a part is X-rayed the close-up hides other parts' readouts.
           const read =
               (!o.xray || o.xray === p.id) &&
@@ -271,20 +289,6 @@ export function Scene({
                       ')'
                   }}
                 >
-                  {!o.flat && read && (
-                    <b className={'read ' + k}>
-                      {f?.failed
-                        ? 'FUSE'
-                        : k === 'probe'
-                          ? o.f?.states[p.id + '.0']
-                          : k === 'motor'
-                            ? Math.round(((f?.omega || 0) * 30) / Math.PI) +
-                              ' rpm'
-                            : (f?.read || 0).toFixed(k === 'volt' ? 1 : 2) +
-                              ' ' +
-                              (k === 'amp' ? 'A' : 'V')}
-                    </b>
-                  )}
                   {model(k) === 'volt' && !o.flat && (
                     <i
                       className="needle"
@@ -326,6 +330,22 @@ export function Scene({
                   </button>
                 );
               })}
+              {!o.flat && read && (
+                <b className={'read ' + k} id={'read' + p.id}>
+                  {f?.failed
+                    ? 'FUSE'
+                    : k === 'probe'
+                      ? o.f?.states[p.id + '.0']
+                      : k === 'motor'
+                        ? Math.round(((f?.omega || 0) * 30) / Math.PI) + ' rpm'
+                        : fixed(
+                            resolve(f?.read || 0, k === 'amp' ? 'A' : 'V'),
+                            k === 'volt' ? 1 : 2
+                          ) +
+                          ' ' +
+                          (k === 'amp' ? 'A' : 'V')}
+                </b>
+              )}
               <div
                 className={o.over.includes('Values') ? 'tag values' : 'tag'}
                 id={'tag' + p.id}
@@ -336,7 +356,7 @@ export function Scene({
                       {p.id} · {fmt(v, 'V')}
                     </span>
                     <span>{fmt(i, 'A')}</span>
-                    <span>{fmt(i * v, 'W')}</span>
+                    <span>{fmt(w, 'W')}</span>
                   </>
                 ) : (o.selected === p.id && !o.flat) ||
                   f?.failed ||
@@ -395,15 +415,15 @@ function summary({ c, f }: Options) {
   }
   let nodes = [...new Set(sets.values())];
   return c.parts.map((p) => {
-    let r = f?.readings[p.id];
+    let r = shown(p.k, f?.readings[p.id]);
     return (
       <p key={p.id}>
         {catalog[p.k].name} {p.id}, nodes{' '}
         {catalog[p.k].pins
           .map((_, j) => nodes.indexOf(sets.get(p.id + '.' + j)!) + 1)
           .join(', ')}
-        . {fmt(r?.v || 0, 'V')} across, {fmt(r?.i || 0, 'A')} through.{' '}
-        {r?.warning}
+        . {fmt(r.v, 'V')} across, {fmt(r.i, 'A')} through.{' '}
+        {f?.readings[p.id]?.warning}
       </p>
     );
   });

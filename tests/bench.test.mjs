@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { Engine, segments, junction } from '../src/bench/engine.ts';
-import { initial, keys, catalog, model } from '../src/bench/config.ts';
+import {
+  initial,
+  keys,
+  catalog,
+  model,
+  fixed,
+  fmt,
+  shown
+} from '../src/bench/config.ts';
 import { reference } from '../src/bench/reference.ts';
 import {
   circuit as c,
@@ -387,4 +395,40 @@ test('fractional frame times cannot make C/dt swallow the grounding conductance'
   for (let dt of [0.025, 0.0250000002, 0.025000001, 0.025000002])
     assert.equal(e.advance(dt).error, '');
   near(e.time, 0.1);
+});
+
+test('sources report delivered power as positive and readouts round like meters', () => {
+  const e = new Engine(examples[1]);
+  e.advance(0.5);
+  const r = shown('supply', e.readings.V);
+  assert.equal(fmt(r.i, 'A'), '2.5 mA');
+  assert.equal(fmt(r.w, 'W'), '12.5 mW');
+  // The panel's current display rounds 2.5 mA up, as a real supply does.
+  assert.equal(fixed(Math.abs(r.i), 3), '0.003');
+  // A load still reports the current it takes.
+  assert(shown('resistor', e.readings.R).i > 0);
+  for (const k of ['pack', 'aa', 'nine', 'wave'])
+    assert.equal(shown(k, { v: 2, i: -0.1 }).w, 0.2, k);
+});
+
+test('values below what an instrument resolves read 0', () => {
+  // Reverse-biased diode leakage is solver gmin, not a reading.
+  assert.equal(fmt(1.67e-9, 'A'), '0 A');
+  assert.equal(fmt(-3e-5, 'V'), '0 V');
+  assert.equal(fixed(-0.00004, 1), '0.0');
+  assert.equal(shown('diode', { v: -2.8, i: -1.7e-9 }).i, 0);
+  assert.equal(fmt(2e-6, 'A'), '2 µA');
+});
+
+test('the rectifier opens its scope on generator and load voltage', () => {
+  const q = examples.find((e) => e.title === 'Half-wave rectifier');
+  assert.deepEqual(q.scope, ['V.v', 'R.v']);
+  assert.deepEqual(parse(JSON.stringify(q)).scope, q.scope);
+  for (const scope of [
+    ['X.v'],
+    ['V.q'],
+    'V.v',
+    ['V.v', 'V.i', 'R.v', 'R.i', 'D.v']
+  ])
+    assert.throws(() => parse(JSON.stringify({ ...q, scope })));
 });
