@@ -1,3 +1,5 @@
+import { keys, config } from '../bench/config';
+import { labs } from '../bench/labs';
 import { createIsomorphicFn } from '@tanstack/react-start';
 import { getRequestUrl } from '@tanstack/react-start/server';
 
@@ -23,16 +25,26 @@ type Site = {
 
 /** What search engines and link previews read about this site. */
 export const site: Site = {
-  name: 'My App',
-  description: 'Built with Layerwise',
+  name: config.name,
+  description: 'Build and measure low-voltage circuits in a real-time 3D lab.',
   url: '',
-  image: '',
+  image: '/og/home.jpg',
   imageAlt: '',
   googleSiteVerification: ''
 };
 
 /** Public pages in `/sitemap.xml`. Add every page search engines should find. */
-export const sitemapPaths: string[] = ['/'];
+export const sitemapPaths: string[] = [
+  '/',
+  '/bench',
+  '/about',
+  '/credits',
+  '/gallery',
+  '/labs',
+  '/parts',
+  ...keys.map((k) => '/parts/' + k),
+  ...labs.map((_, i) => '/labs/' + (i + 1))
+];
 
 const requestOrigin = createIsomorphicFn()
   .server(() => getRequestUrl().origin)

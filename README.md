@@ -1,69 +1,53 @@
-# Layerwise project
+[![Powered by Layerwise](https://layerwise.app/powered-by.png)](https://layerwise.app)
 
-<a href="https://layerwise.app"><img src="https://layerwise.app/powered-by.png" alt="Powered by Layerwise" width="320" /></a>
+# Voltbench
 
-This is the starter used for new Layerwise projects. It is a full-stack React
-app built with TanStack Start and deployed to Cloudflare Workers. The template
-includes Better Auth, a D1 database with Drizzle ORM, Tailwind CSS, shadcn/ui,
-and the Layerwise preview bridge.
+A real-time electronics teaching bench built with TanStack Start, React, TypeScript and three.js. The first scene is a closed switch, two rechargeable cells in a pack and a tungsten lamp.
 
-## Commands
+![The opening circuit](public/og/home.jpg)
 
-```bash
-pnpm dev
-pnpm check-types
-pnpm build
-pnpm auth:generate
-pnpm db:generate --name <migration_name>
-pnpm db:migrate
-pnpm cf-typegen
-pnpm release
+## Run
+
+Use Node 24 or later with TypeScript stripping and Zstandard support, pnpm 11 and Chrome. Run `pnpm install`, then `pnpm dev` for a standalone checkout. In Layerwise, use its managed preview. Use localhost or HTTPS for WebGPU. Append `?webgl` to exercise WebGL 2.
+
+`pnpm run check-types`, `pnpm run lint`, `pnpm test` and `pnpm run build` verify the project. For browser checks set `BENCH_URL` to the running preview origin, without a trailing slash. Run `pnpm pages` to capture the page set in headless Chrome at 1440 and 390 px and refresh share images. Use `pnpm pages --verify` to skip image updates. Run `pnpm interactions` for interaction screenshots and frame timing. Screenshots go to the system temporary directory under `volt-review` and `volt-actions`.
+
+## Use the bench
+
+- Click the switch. Select a wire and choose **Insert in series** to add a second bulb. Open the Meters category and place a voltmeter, then drag each tip to a lamp terminal.
+- Drag an unused terminal to another terminal to add a lead. Drag a connected end to reconnect it. Click two terminals in succession to add a branch. The part inspector also offers a Connect menu.
+- Drag the background to orbit, Shift-drag to pan, and scroll to zoom. On touch screens use two fingers to pan and pinch. Drag horizontally on the fan to drive the motor. Use the inspector to reverse the wiring.
+- Tab to parts, leads and terminals. Enter selects, arrows move, Alt with arrows pans, Delete removes and Escape dismisses. Use Ctrl or Command with Z for undo and add Shift for redo.
+- Graph offers a ten-second scope, I–V traces and a logic analyzer. Use **Circuit menu** for truth tables or a blank bench. Open Settings for IEC-style symbols, meter loading, battery drain, light theme and current direction.
+- The home page always starts with the demo. The sandbox at `/bench` resumes the latest edited circuit. Lab progress and circuits use local storage. JSON and URL fragments carry the circuit, without live temperature, history or failure state. The D1 binding remains for Layerwise identification. There are no account or email endpoints.
+
+## Change configuration
+
+Edit `src/bench/config.ts`. It exports the brand and theme, lead and overlay palette, solver and meter settings, logic limits, motor and lamp constants, the catalog, terminal positions, tray defaults and initial circuit. The catalog key is the durable file and model identifier. Keep the numeric model values and the displayed rating in agreement. For example, to try a half-watt resistor, change the resistor entry’s rating from `10 Ω–1 MΩ · ¼ W` to `10 Ω–1 MΩ · ½ W` and its last argument from `0.25` to `0.5`. Check the tray tooltip, parts list, detail and a 100 Ω resistor at 6 V. Its 0.36 W is above the old rating and below the new one. Rebuild the mat after changing the mat color.
+
+## Add an example or a lab
+
+Append a circuit to `examples` in `src/bench/circuits.ts`. The first string is the title. The next lists space-separated ID, catalog key and optional numeric value or on state, joined with colons. The last lists nets. Commas join terminals and spaces separate nets. Terminal indices start at zero, in the catalog’s pin order.
+
+```ts
+c('Matched loads', 'V:supply:3 A:resistor:330 B:resistor:330', 'V.0,A.0 A.1,B.0 B.1,V.1')
 ```
 
-`db:migrate` applies generated Drizzle migrations to the local D1 database.
-Layerwise applies the same migrations to the project's production D1 database
-during publishing.
+The gallery and the sandbox example query use the array order. Verify a new entry in both. To add a guided activity append a `lab(...)` in `src/bench/labs.ts`. Supply the goal, prepared circuit, prediction, answer choices, zero-based correct index and explanation. Each step has student text, a predicate of frame, circuit and active tool, and optionally the next prepared layout. Add corresponding solution actions to the lab test and update its count. Numeric URLs, print worksheets and sitemap entries are derived from the lab list. Run the page capture after content changes.
 
-## Important files
+## Add a part
 
-- `src/routes/`: TanStack Router file routes
-- `src/lib/auth.ts`: Better Auth server configuration
-- `src/lib/auth.functions.ts`: client-callable server functions
-- `src/db/schema.ts`: Drizzle schema
-- `vite.config.ts`: Cloudflare, TanStack Start, React, Tailwind, and Layerwise
-  plugins
-- `wrangler.jsonc`: local Worker, D1, Storage, and Email bindings
-- `src/lib/storage.ts`: Layerwise Storage types and helpers for `env.STORAGE`
-- `src/lib/email.ts`: Layerwise Email types for `env.EMAIL`
-- `src/lib/analytics.ts`: `track()` and types for custom analytics events
-- `src/lib/site.ts`: site name, share image, indexed address, and sitemap pages
-- `src/utils/seo.ts`: `seo()` head tags for each route
+1. Add its catalog specification and pin positions in config. Use SI values. Add a short entry in `reference.ts` with function, connections, assumptions and a common mistake.
+2. Build the geometry in `scripts/parts.py`. One scene unit represents 10 mm. Small parts are enlarged on teaching carriers. The Blender axes are X right, Y back, Z up. The exported scene uses Y up. Material names select the real-time surface and animation. Group internal pieces under distinct material names beginning with `inside`.
+3. Implement its stamp, state update, stress behavior and tests in `engine.ts` and `tests/bench.test.mjs`. Add controls in `Bench.tsx`, motion in `render.ts` and the terminal-aligned symbol in `Symbol.tsx`. Add its adjustable ranges to the import validator in `circuits.ts`.
+4. Run `pnpm models` with Blender 5 on PATH, in the usual macOS application location, or set `BLENDER` to its executable. To regenerate selected meshes use `node scripts/models.mjs bulb lamp`. Blender runs in background mode. The script exports GLBs, then applies meshopt. `node scripts/mat.mjs` rebuilds the original KTX2 work mat with Zstandard compression. The meshes use procedural materials. With the local dev preview available, run `pnpm thumbnails` and `pnpm pages`.
 
-## Storage
+## Reference circuits and assumptions
 
-Server code stores files with `env.STORAGE` from `cloudflare:workers`. Files
-are private by default; save keys (not URLs) in D1 and show private files with
-`env.STORAGE.signedUrl(key)`. The local preview and the published app share the
-project's one Storage, so files written while testing are real files.
+`scripts/fixtures.mjs` runs ngspice through the development-only EEcircuit engine. Append a netlist with a measurable out node and add the equivalent wiring to the fixture loop in the tests. Run `pnpm fixtures` and inspect the netlist and voltages in `tests/spice.json` before running tests. Commit the fixtures together with the generator. The simulator ships its own solver.
 
-## Search and sharing
+The worker solves finite-resistance branches in Norton form with a branch-current unknown for the regulated source. It uses pivoted dense elimination, Newton iterations, source and conductance stepping, and backward Euler for stored energy. Gates update after a step. The thresholds retain prior state in the invalid band. Floating input behavior is deterministic. Labs use simplified thermal laws, fitted room-temperature junction models, idealized rail-powered modules and illustrative stress limits. The renderer compresses physical scales and current speeds. Delay values for the gate equivalents refer to the typical 4.5 V entries of TI SN74HC00, 02, 04, 08, 32, 86, 74 and 161 data sheets. See `/credits` for reading and component references. This is a learning tool for low-voltage circuits.
 
-Each route sets its head with `seo({ title, description, path })`, which adds
-the canonical URL and the link-preview tags that Google, Instagram, iMessage,
-and WhatsApp read. Signed-in and sign-in pages pass `noindex: true`.
-`/robots.txt` and `/sitemap.xml` are generated from `src/lib/site.ts`; add each
-public page to `sitemapPaths`. After connecting a custom domain, set `site.url`
-to it so search engines index one address.
+## Licenses
 
-## Email
-
-Server code sends transactional email with `env.EMAIL.send()` from
-`cloudflare:workers`: one recipient per email, `html` and/or `text`, and an
-optional `replyTo`. It returns `{ data, error }` and never throws for delivery
-problems, so check `error.code`. The local preview never sends real email:
-messages and sign-in codes appear under Email → Local in the Layerwise app.
-Published apps send from the project's address after the first publish.
-
-Keep secrets server-side. Variables prefixed with `VITE_` are included in the
-browser bundle. `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, and `AUTH_EMAIL_URL`
-belong in the Worker environment.
+DM Sans Variable and IBM Plex Mono are bundled locally via Fontsource. DSEG7 Classic is served from public for the meter. Each uses the SIL Open Font License. Copies are in `licenses/`. No audio, HDRI or external model library is used. See `THIRD_PARTY_NOTICES` for the Brownout MIT notice. All models and textures are generated by the included scripts.

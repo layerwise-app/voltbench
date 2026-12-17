@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 64 64" role="img" aria-label="Voltbench">
+  <rect width="64" height="64" rx="16" fill="#ffbf30"/>
+  <path d="M14 18 27 49" stroke="#152720" stroke-width="7" stroke-linecap="round"/>
+  <circle cx="14" cy="18" r="7" fill="#152720"/>
+  <circle cx="14" cy="18" r="2.7" fill="#ffbf30"/>
+  <path d="M35.5 10H54L40 26H53L25.5 54.5 32.5 34H22Z" fill="#152720" stroke="#152720" stroke-width="1.4" stroke-linejoin="round"/>
+</svg>

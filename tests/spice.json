@@ -1,0 +1,121 @@
+[
+  {
+    "k": "red",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench red\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.8430683151943182e-18 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 1.9188993607138582
+  },
+  {
+    "k": "red",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench red\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.8430683151943182e-18 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.017062270601288
+  },
+  {
+    "k": "yellow",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench yellow\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=2.693765193964509e-19 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.014706339305114
+  },
+  {
+    "k": "yellow",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench yellow\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=2.693765193964509e-19 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.114270089784997
+  },
+  {
+    "k": "green",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench green\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=3.937114463090069e-20 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.110397374729475
+  },
+  {
+    "k": "green",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench green\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=3.937114463090069e-20 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.2114579011975857
+  },
+  {
+    "k": "blue",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench blue\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.1982371421639672e-27 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.9636467222504397
+  },
+  {
+    "k": "blue",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench blue\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.1982371421639672e-27 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 3.08509608516822
+  },
+  {
+    "k": "white",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench white\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.1982371421639672e-27 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 2.9636467222504397
+  },
+  {
+    "k": "white",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench white\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.1982371421639672e-27 N=2.010438816934081 Rs=4)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 3.08509608516822
+  },
+  {
+    "k": "diode",
+    "V": 4,
+    "R": 220,
+    "netlist": "Voltbench diode\nV1 s 0 4\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.7866065739060992e-9 N=1.7398028223468007 Rs=0.08)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 0.7183855275608944
+  },
+  {
+    "k": "diode",
+    "V": 7,
+    "R": 220,
+    "netlist": "Voltbench diode\nV1 s 0 7\nR1 s out 220\nD1 out 0 J\n.model J D(Is=1.7866065739060992e-9 N=1.7398028223468007 Rs=0.08)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 0.7484675023003851
+  },
+  {
+    "k": "zener",
+    "V": 9,
+    "R": 82,
+    "netlist": "Voltbench zener\nV1 s 0 9\nR1 s out 82\nD1 0 out J\n.model J D(Is=1.8n N=1 Rs=0.1 BV=5.0951 IBV=49m)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 5.099092418692711
+  },
+  {
+    "k": "npn",
+    "V": 5,
+    "R": 1000,
+    "netlist": "Voltbench npn\nV1 s 0 5\nR1 s out 1000\nRb s b 100k\nQ1 out b 0 Q\n.model Q NPN(Is=6.734f BF=180 BR=0.18)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 0.19183121635028982
+  },
+  {
+    "k": "npn",
+    "V": 5,
+    "R": 1500,
+    "netlist": "Voltbench npn\nV1 s 0 5\nR1 s out 1500\nRb s b 100k\nQ1 out b 0 Q\n.model Q NPN(Is=6.734f BF=180 BR=0.18)\n.options reltol=1e-7 abstol=1e-13\n.op\n.end",
+    "v": 0.17025642821648734
+  },
+  {
+    "k": "rectifier",
+    "V": 5,
+    "R": 1000,
+    "netlist": "Voltbench rectifier\nV1 s 0 5\nR1 s out 1000\nD1 out a J\nC1 a 0 470u\n.model J D(Is=1.78n N=1.74 Rs=0.08)\n.options reltol=1e-7 abstol=1e-13\n.tran 50u 0.1 uic\n.end",
+    "v": 1.4849762278609577
+  },
+  {
+    "k": "half-wave",
+    "V": 5,
+    "R": 1000,
+    "netlist": "Half-wave rectifier, 2 Hz, measured after the negative half-cycle\nVdrive vin 0 SIN(0 5 2)\nRsource vin a 1\nD1 a out J\n.model J D(Is=1.8n N=1.74 Rs=.08)\nRload out 0 1k\nCfilter out 0 470u\n.tran 50u 0.5 uic\n.end",
+    "v": 2.005056774062429
+  }
+]
