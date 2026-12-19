@@ -541,6 +541,7 @@ export async function start(
     });
     group.clear();
     tick = [];
+    glows = [];
   }
   function shadow(
     x: number,
@@ -565,7 +566,19 @@ export async function start(
     mesh.position.set(x, 0.005, z);
     group.add(mesh);
   }
-  function glow(parent: T.Object3D, y: number, size: number, color: string) {
+  // Camera-facing glows. `at` is the glow's center in its parent; `ground` is
+  // the height of the surface under it (the mat or a panel deck) and `self`
+  // the radius of the part that emits it.
+  type Glow = T.Sprite & { at: T.Vector3; ground: number; self: number };
+  let glows: Glow[] = [];
+  function glow(
+    parent: T.Object3D,
+    y: number,
+    size: number,
+    color: string,
+    ground = 0,
+    self = 0
+  ) {
     let sp = new T.Sprite(
       new T.SpriteMaterial({
         map: blur,
@@ -578,7 +591,50 @@ export async function start(
     sp.position.set(0, y, 0);
     sp.scale.setScalar(size);
     parent.add(sp);
-    return sp;
+    const g = Object.assign(sp, { at: new V(0, y, 0), ground, self });
+    glows.push(g);
+    return g;
+  }
+  // A camera-facing glow is a vertical-ish card through its source, so once
+  // the camera tilts its lower half sinks into the surface below and the
+  // emitter's own body, which cut it with a hard line. Sliding it toward the
+  // camera along the view direction changes only its depth under the
+  // orthographic camera: just far enough to clear its own part and stay above
+  // the surface under it, so only parts truly in front still hide it.
+  const toCam = new V(),
+    center = new V();
+  function lift() {
+    camera.getWorldDirection(toCam).negate();
+    const s = Math.max(toCam.y, 0.15),
+      c = Math.sqrt(Math.max(0, 1 - toCam.y * toCam.y));
+    for (const g of glows) {
+      const parent = g.parent;
+      if (!parent || !g.visible) continue;
+      parent.updateWorldMatrix(true, false);
+      // Its texture fades out just inside the card's edge.
+      const r = g.scale.x * 0.48,
+        d = Math.max(g.self, (r * c - (g.at.y - g.ground)) / s + 0.02);
+      parent.localToWorld(center.copy(g.at)).addScaledVector(toCam, d);
+      g.position.copy(parent.worldToLocal(center));
+    }
+  }
+  // Light the lamp throws on the mat, lying flat on it.
+  function pool(parent: T.Object3D, size: number, color: string) {
+    const mesh = new T.Mesh(
+      new T.PlaneGeometry(size, size),
+      new T.MeshBasicMaterial({
+        map: blur,
+        transparent: true,
+        color,
+        blending: T.AdditiveBlending,
+        depthWrite: false
+      })
+    );
+    mesh.rotation.x = -pi / 2;
+    mesh.position.y = 0.012;
+    mesh.renderOrder = 1;
+    parent.add(mesh);
+    return mesh;
   }
   // Indicator brightness from 0 to 1.
   function ledLevel(p: Item, id: string, f?: Frame) {
@@ -947,9 +1003,16 @@ export async function start(
           obj.add(mesh);
         }
         for (const d of lay.leds) {
-          const g = glow(obj, lay.deck + 0.28, d.id === 'pwr' ? 0.6 : 1, d.c);
-          g.position.x = d.x;
-          g.position.z = d.z;
+          const g = glow(
+            obj,
+            lay.deck + 0.28,
+            d.id === 'pwr' ? 0.6 : 1,
+            d.c,
+            lay.deck,
+            0.25
+          );
+          g.at.x = d.x;
+          g.at.z = d.z;
           tick.push(
             ({ f }) => (g.material.opacity = ledLevel(p, d.id, f) * 0.55)
           );
@@ -968,9 +1031,9 @@ export async function start(
             [-dw / 2, -dh / 4],
             [0, 0]
           ].forEach(([u, v], j) => {
-            const g = glow(obj, 0.75, 1.5, '#ff3010');
-            g.position.x = cx + u;
-            g.position.z = z + v;
+            const g = glow(obj, 0.75, 1.5, '#ff3010', lay.deck, 0.2);
+            g.at.x = cx + u;
+            g.at.z = z + v;
             tick.push(
               ({ f }) =>
                 (g.material.opacity = f?.readings[p.id]?.bits[j] ? 0.42 : 0)
@@ -1017,14 +1080,14 @@ export async function start(
         shadow(p.x, p.z, long ? 5.3 : 6.25, size, rot, 1);
       }
       if (p.k === 'resistor') {
-        const smoke = glow(obj, 0.56, 1.35, '#c4c9c4');
+        const smoke = glow(obj, 0.56, 1.35, '#c4c9c4', 0, 0.5);
         let elapsed = 0;
         tick.push(({ f }, dt) => {
           if (!f?.readings[p.id]?.failed) elapsed = 0;
           else elapsed += dt;
           smoke.visible = elapsed > 0 && elapsed < 1 && !reduced;
-          smoke.position.y = 0.7 + elapsed * 2.5;
-          smoke.position.x = Math.sin(elapsed * 5) * 0.3;
+          smoke.at.y = 0.7 + elapsed * 2.5;
+          smoke.at.x = Math.sin(elapsed * 5) * 0.3;
           smoke.material.opacity = 0.5 * (1 - elapsed);
         });
       }
@@ -1288,17 +1351,19 @@ export async function start(
           if (m === 'bulb' || m === 'led') {
             let is = m === 'bulb',
               color = is ? '#ff8b19' : led[p.k];
-            let lamp = glow(obj, is ? 3.47 : 1.5, is ? 7.8 : 3, color),
+            // The bulb's glass and the LED's dome are this far in radius.
+            const self = is ? 1.5 : 0.7;
+            let lamp = glow(obj, is ? 3.47 : 1.5, is ? 7.8 : 3, color, 0, self),
               core = glow(
                 obj,
                 is ? 3.46 : 1.5,
                 is ? 3.15 : 1.2,
-                is ? '#ffba43' : color
+                is ? '#ffba43' : color,
+                0,
+                self
               );
-            core.material.depthTest = false;
             core.renderOrder = 4;
-            let pool = glow(obj, 0.04, is ? 10 : 5, color);
-            pool.material.depthTest = true;
+            let spill = pool(obj, is ? 10 : 5, color);
             let pl = new T.PointLight(color, 0, 8, 1.65);
             pl.position.y = is ? 3.1 : 1.6;
             obj.add(pl);
@@ -1313,7 +1378,7 @@ export async function start(
                       : clamp((s?.i || 0) / 0.02);
               lamp.material.opacity = a * 0.55;
               core.material.opacity = a * 0.51;
-              pool.material.opacity = a * 0.18;
+              spill.material.opacity = a * 0.18;
               pl.intensity = a * (is ? 6 : 4);
             });
           }
@@ -1503,6 +1568,7 @@ export async function start(
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
     for (let fn of tick) fn(o, dt);
+    lift();
     renderer.render(scene, camera);
   }
   raf = requestAnimationFrame(draw);
