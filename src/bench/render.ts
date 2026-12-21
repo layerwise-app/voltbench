@@ -25,6 +25,7 @@ import {
   type Circuit
 } from './config';
 import { clamp, type Frame } from './engine';
+import { spinRatio, spinStep } from './spin';
 import { silkscreen, keyCap, drawReadout, dmmModes } from './panels';
 import { route, ribbonPitch } from './route';
 import { cutaway, cutaways, framing } from './xray';
@@ -197,6 +198,34 @@ function soft() {
       g.addColorStop(r, 'rgba(255,255,255,' + a + ')');
     c.fillStyle = g;
     c.fillRect(0, 0, 256, 256);
+  });
+}
+// Motion blur for the motor's five-blade fan, seen from above: a faint disc
+// with a soft trail behind each blade's trailing edge (for a positive spin).
+// Blades sit at angles i·72° with straight edges 0.31 either side of their
+// axis; the disc spans the fan's 1.74 radius.
+function fanBlur() {
+  return canvas(256, 256, (c) => {
+    const img = c.createImageData(256, 256),
+      tau = 2 * pi,
+      trail = 0.62;
+    for (let py = 0; py < 256; py++)
+      for (let px = 0; px < 256; px++) {
+        const x = ((px + 0.5 - 128) / 128) * 1.74,
+          y = ((128 - py - 0.5) / 128) * 1.74,
+          r = Math.hypot(x, y),
+          phi = Math.atan2(y, x),
+          edge = Math.asin(Math.min(1, 0.31 / Math.max(r, 1e-3))),
+          ring = clamp((r - 0.3) / 0.15) * clamp((1.72 - r) / 0.12);
+        let a = 0.1;
+        for (let i = 0; i < 5; i++) {
+          const d = (((i * tau) / 5 - edge - phi) % tau + tau) % tau;
+          if (d < trail) a += 0.5 * (1 - d / trail) ** 2;
+        }
+        const k = (py * 256 + px) * 4;
+        img.data.set([255, 255, 255, Math.round(255 * ring * Math.min(1, a))], k);
+      }
+    c.putImageData(img, 0, 0);
   });
 }
 function environment() {
@@ -1164,6 +1193,16 @@ export async function start(
                 pivot.rotation.x = next;
               } else pivot.rotation.y = -knobAngle(p, key);
           });
+          // The fan turns at its shown rate (see spin.ts); blades always
+          // stay drawn and the blur below them follows the same angle.
+          const fan = { angle: 0, rate: 0 };
+          if (p.k === 'motor')
+            tick.push(({ f, run }, dt) => {
+              const omega = f?.readings[p.id]?.omega || 0,
+                moving = run && !reduced && !thumb;
+              fan.angle += moving ? spinStep(p.id, omega, dt) : 0;
+              fan.rate = moving ? omega / spinRatio(p.id, omega) : 0;
+            });
           for (const o of meshes) {
             o.userData.shared = true;
             const name: string = o.material.name,
@@ -1221,8 +1260,9 @@ export async function start(
               mat.depthWrite = false;
               mat.envMapIntensity = 3;
             }
-            let start = o.position.clone();
-            tick.push(({ f, xray, over, run }, dt) => {
+            let start = o.position.clone(),
+              turn0 = o.rotation.y;
+            tick.push(({ f, xray, over }) => {
               let state = f?.readings[p.id],
                 active = xray === p.id;
               o.visible = !(active && cut?.hide.includes(name));
@@ -1275,11 +1315,7 @@ export async function start(
                 o.visible = !!p.on || thumb;
               if (name === 'red' && p.k === 'push')
                 o.position.y = start.y - (p.on ? 0.18 : 0);
-              if (name === 'fan' && run && !reduced) {
-                let omega = state?.omega || 0;
-                o.rotation.y += dt * omega;
-                o.visible = !active && Math.abs(omega) < 36;
-              }
+              if (name === 'fan') o.rotation.y = turn0 + fan.angle;
               if (name === 'dial' && p.k === 'pot')
                 o.rotation.y =
                   p.k === 'pot'
@@ -1330,23 +1366,34 @@ export async function start(
             });
           }
           if (p.k === 'motor') {
-            const disc = new T.Mesh(
-              new T.CylinderGeometry(1.73, 1.73, 0.06, 48),
-              new T.MeshBasicMaterial({
-                color: 0xff9434,
-                transparent: true,
-                opacity: 0.42
-              })
-            );
-            disc.position.y = 2.77;
-            obj.add(disc);
-            tick.push(
-              ({ f, xray }) =>
-                (disc.visible =
-                  !reduced &&
-                  xray !== p.id &&
-                  Math.abs(f?.readings[p.id]?.omega || 0) >= 36)
-            );
+            // A soft blur trails each blade, faint at a crawl and strongest
+            // near the top shown rate, so speed reads without hiding blades.
+            const tex = fanBlur();
+            owned.push(tex);
+            const blur = new T.Mesh(
+                new T.CircleGeometry(1.74, 64),
+                new T.MeshBasicMaterial({
+                  map: tex,
+                  color: paint.fan,
+                  transparent: true,
+                  depthWrite: false,
+                  side: T.DoubleSide,
+                  opacity: 0
+                })
+              ),
+              turn = new T.Group();
+            blur.rotation.x = -Math.PI / 2;
+            turn.position.y = 2.6;
+            turn.add(blur);
+            obj.add(turn);
+            tick.push(({ xray }) => {
+              const a = clamp((Math.abs(fan.rate) - 3) / 15);
+              blur.visible = a > 0 && xray !== p.id;
+              blur.material.opacity = a * 0.9;
+              turn.rotation.y = fan.angle;
+              // The trails sit behind the blades for either direction.
+              blur.scale.y = fan.rate < 0 ? -1 : 1;
+            });
           }
           if (m === 'bulb' || m === 'led') {
             let is = m === 'bulb',

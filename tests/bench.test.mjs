@@ -432,3 +432,31 @@ test('the rectifier opens its scope on generator and load voltage', () => {
   ])
     assert.throws(() => parse(JSON.stringify({ ...q, scope })));
 });
+
+test('fast rotors are shown slowed by a clean ratio, never strobing', async () => {
+  const { spinRatio, spinStep, spinTop, rpmLabel } = await import(
+    '../src/bench/spin.ts'
+  );
+  const rad = (rpm) => (rpm * Math.PI) / 30;
+  // Slow rotors turn honestly; 6,994 rpm reads like the X-ray label.
+  assert.equal(spinRatio('a', rad(150)), 1);
+  assert.equal(rpmLabel('b', rad(6994), true), '6,994 rpm · shown 1/50');
+  assert.equal(rpmLabel('c', rad(6994), false), '6,994 rpm');
+  // Every speed up to the generator's limit is shown at 1–4 turns a second
+  // once slowed, and a faster rotor never looks slower within a ratio.
+  let last = 0,
+    ratio = 1;
+  for (let w = 1; w <= 1500; w += 1) {
+    const k = spinRatio('d', w),
+      shown = w / k;
+    assert.ok(shown <= spinTop + 1e-9);
+    if (k > 1) assert.ok(shown >= spinTop * 0.35);
+    if (k === ratio) assert.ok(shown >= last);
+    last = shown;
+    ratio = k;
+    // Each 60 fps frame turns well under half the 72° blade spacing.
+    assert.ok(Math.abs(spinStep('d', w, 1 / 60)) < 0.5 * ((2 * Math.PI) / 5));
+  }
+  // Even a long dropped frame keeps the step short and in the right direction.
+  assert.ok(spinStep('e', -900, 0.2) < 0 && spinStep('e', -900, 0.2) >= -0.4);
+});

@@ -12,6 +12,11 @@ import {
 import type { Options, start } from './render';
 import { extent, sheet } from './schematic';
 import { markup } from './sketch';
+import { rpmLabel } from './spin';
+// The 3D fan stands still under reduced motion, so its label claims no slowdown.
+const reduced =
+  typeof matchMedia !== 'undefined' &&
+  matchMedia('(prefers-reduced-motion: reduce)').matches;
 export type View = Awaited<ReturnType<typeof start>>;
 
 // Synthetic pointers (automation, some assistive tools) have no active
@@ -337,7 +342,7 @@ export function Scene({
                     : k === 'probe'
                       ? o.f?.states[p.id + '.0']
                       : k === 'motor'
-                        ? Math.round(((f?.omega || 0) * 30) / Math.PI) + ' rpm'
+                        ? rpmLabel(p.id, f?.omega || 0, o.run && !reduced)
                         : fixed(
                             resolve(f?.read || 0, k === 'amp' ? 'A' : 'V'),
                             k === 'volt' ? 1 : 2
