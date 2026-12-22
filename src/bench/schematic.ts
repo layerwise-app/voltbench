@@ -4,7 +4,7 @@
 // x' = x cos r + z sin r, z' = −x sin r + z cos r.
 // A flipped symbol is mirrored top to bottom before it is turned.
 import { catalog, fmt, model, type Circuit, type Item } from './config.ts';
-import { planar } from './planar.ts';
+import { embed, planar } from './planar.ts';
 export const G = 0.5;
 export type P = [number, number];
 export type Sym = { hx: number; hz: number; pins: P[] };
@@ -237,19 +237,22 @@ export function placeOf(p: Item): Place {
     ...(p.sf ? { f: true } : {})
   };
 }
-// Fewest bends for an orthogonal path that leaves p along d and enters q
-// against its outward direction e.
-function bends(p: P, d: P, q: P, e: P) {
-  const vx = q[0] - p[0],
-    vz = q[1] - p[1],
-    ax = -e[0],
-    az = -e[1],
-    ahead = vx * d[0] + vz * d[1],
-    across = vx * d[1] - vz * d[0];
-  if (d[0] === ax && d[1] === az)
+// Fewest bends for an orthogonal path over v that leaves along d and arrives
+// against the outward direction e.
+function bends(
+  vx: number,
+  vz: number,
+  dx: number,
+  dz: number,
+  ex: number,
+  ez: number
+) {
+  const ahead = vx * dx + vz * dz,
+    across = vx * dz - vz * dx;
+  if (dx === -ex && dz === -ez)
     return Math.abs(across) < 1e-6 && ahead > 0 ? 0 : ahead > 0 ? 2 : 4;
-  if (d[0] === -ax && d[1] === -az) return Math.abs(across) < 1e-6 ? 4 : 2;
-  return ahead > 0 && vx * ax + vz * az > 0 ? 1 : 3;
+  if (dx === ex && dz === ez) return Math.abs(across) < 1e-6 ? 4 : 2;
+  return ahead > 0 && vx * ex + vz * ez < 0 ? 1 : 3;
 }
 const settled = new WeakMap<Circuit, Circuit>();
 // Recent layouts by what they depend on, so changing a part's value keeps the
@@ -288,16 +291,81 @@ export function tidy(c: Circuit, keep = false): Circuit {
   const index = new Map(c.parts.map((p, i) => [p.id, i]));
   const free = c.parts.map((p) => !(keep && fixed(p)));
   const scale = 0.85;
-  const home = c.parts.map((p) => [p.x * scale, p.z * scale]);
-  const at: Place[] = c.parts.map((p, i) =>
-    free[i]
-      ? {
-          x: snap(home[i][0]),
-          z: snap(home[i][1]),
-          r: model(p.k) === 'board' ? 0 : quarter(p.r)
-        }
-      : placeOf(p)
+  const homeX = Float64Array.from(c.parts, (p) => p.x * scale),
+    homeZ = Float64Array.from(c.parts, (p) => p.z * scale);
+  // Every pose of each symbol. A pose is twice its quarter turns, plus one
+  // when mirrored.
+  const forms = c.parts.map((p) =>
+    [0, 1, 2, 3, 4, 5, 6, 7].map((q) => lie(p.k, (q >> 1) * 90, !!(q & 1)))
   );
+  const stands = forms.map((_, i) =>
+    [0, 1, 2, 3].map((r) => upright(c.parts[i].k, r * 90))
+  );
+  const labelWidth = c.parts.map((p) => caption(p).length * 0.22 + 0.4);
+  // Terminals and their outward directions, listed by part, pose and pin.
+  const count = forms.map((f) => f[0].pins.length),
+    base: number[] = [];
+  let size = 0;
+  for (const k of count) {
+    base.push(size);
+    size += k * 8;
+  }
+  const pinX = new Float64Array(size),
+    pinZ = new Float64Array(size),
+    outX = new Float64Array(size),
+    outZ = new Float64Array(size);
+  forms.forEach((f, i) =>
+    f.forEach((s, q) =>
+      s.pins.forEach((p, j) => {
+        const at = base[i] + q * count[i] + j;
+        pinX[at] = p[0];
+        pinZ[at] = p[1];
+        outX[at] = s.out[j][0];
+        outZ[at] = s.out[j][1];
+      })
+    )
+  );
+  // Where every part is now, with the room its symbol, pins and label take:
+  // beside upright parts, above the rest. Searches try many thousands of
+  // places, so all of this lives in flat arrays.
+  const X = new Float64Array(n),
+    Z = new Float64Array(n),
+    pose = new Uint8Array(n),
+    room = new Float64Array(n * 4);
+  const put = (i: number, x: number, z: number, q: number) => {
+    const b = forms[i][q].box,
+      k = i * 4;
+    X[i] = x;
+    Z[i] = z;
+    pose[i] = q;
+    if (stands[i][q >> 1]) {
+      room[k] = x + b[0] - 0.5;
+      room[k + 1] = z + b[1] - 0.5;
+      room[k + 2] = x + b[2] + 0.3 + labelWidth[i];
+      room[k + 3] = z + b[3] + 0.5;
+    } else {
+      room[k] = x + b[0] - 0.75;
+      room[k + 1] = z + b[1] - 1;
+      room[k + 2] = x + b[2] + 0.75;
+      room[k + 3] = z + b[3] + 0.75;
+    }
+  };
+  type Spots = [Float64Array, Float64Array, Uint8Array];
+  const save = (): Spots => [X.slice(), Z.slice(), pose.slice()],
+    load = ([x, z, q]: Spots) => {
+      for (let i = 0; i < n; i++) put(i, x[i], z[i], q[i]);
+    };
+  c.parts.forEach((p, i) => {
+    const q = free[i]
+      ? {
+          x: snap(homeX[i]),
+          z: snap(homeZ[i]),
+          r: model(p.k) === 'board' ? 0 : quarter(p.r),
+          f: false
+        }
+      : placeOf(p);
+    put(i, q.x, q.z, q.r / 45 + (q.f ? 1 : 0));
+  });
   // Wires as pin pairs between different parts.
   const links: [number, number, number, number][] = [];
   for (const w of c.wires) {
@@ -311,90 +379,105 @@ export function tidy(c: Circuit, keep = false): Circuit {
   const mine = c.parts.map((_, i) =>
     links.filter((l) => l[0] === i || l[2] === i)
   );
-  const wireCost = (l: [number, number, number, number]) => {
-    const [pa, i, pb, j] = l,
-      ka = c.parts[pa].k,
-      kb = c.parts[pb].k,
-      p = pinAt(ka, at[pa], i),
-      q = pinAt(kb, at[pb], j);
-    return (
-      bends(p, outward(ka, at[pa], i), q, outward(kb, at[pb], j)) * 2 +
-      (Math.abs(p[0] - q[0]) + Math.abs(p[1] - q[1])) * 0.2
+  const turnsOf = (l: [number, number, number, number]) => {
+    const a = l[0],
+      b = l[2],
+      p = base[a] + pose[a] * count[a] + l[1],
+      q = base[b] + pose[b] * count[b] + l[3];
+    return bends(
+      X[b] + pinX[q] - (X[a] + pinX[p]),
+      Z[b] + pinZ[q] - (Z[a] + pinZ[p]),
+      outX[p],
+      outZ[p],
+      outX[q],
+      outZ[q]
     );
   };
-  // Room for the symbol, its pins and its label: beside upright parts,
-  // above the rest.
-  // Every pose of each symbol, looked up often enough to matter.
-  const forms = c.parts.map((p) =>
-      [0, 1, 2, 3, 4, 5, 6, 7].map((q) => lie(p.k, (q >> 1) * 90, !!(q & 1)))
-    ),
-    form = (i: number) => forms[i][at[i].r / 45 + (at[i].f ? 1 : 0)];
-  const labelWidth = c.parts.map((p) => caption(p).length * 0.22 + 0.4);
-  const boxOf = (i: number) => {
-    const k = c.parts[i].k,
-      b = form(i).box;
-    if (upright(k, at[i].r))
-      return [
-        at[i].x + b[0] - 0.5,
-        at[i].z + b[1] - 0.5,
-        at[i].x + b[2] + 0.3 + labelWidth[i],
-        at[i].z + b[3] + 0.5
-      ];
-    return [
-      at[i].x + b[0] - 0.75,
-      at[i].z + b[1] - 1,
-      at[i].x + b[2] + 0.75,
-      at[i].z + b[3] + 0.75
-    ];
+  const wireCost = (l: [number, number, number, number]) => {
+    const a = l[0],
+      b = l[2],
+      p = base[a] + pose[a] * count[a] + l[1],
+      q = base[b] + pose[b] * count[b] + l[3];
+    return (
+      turnsOf(l) * 2 +
+      (Math.abs(X[a] + pinX[p] - (X[b] + pinX[q])) +
+        Math.abs(Z[a] + pinZ[p] - (Z[b] + pinZ[q]))) *
+        0.2
+    );
   };
+  // How each pair stands on the bench, as the rules that apply to it.
+  const ROW = 1,
+    RIGHT = 2,
+    LEFT = 4,
+    BELOW = 8,
+    ABOVE = 16,
+    STACKED = 32,
+    LEVEL = 64;
+  const rules = new Uint8Array(n * n);
+  c.parts.forEach((P, i) =>
+    c.parts.forEach((Q, j) => {
+      const bx = Math.abs(Q.x - P.x),
+        bz = Math.abs(Q.z - P.z);
+      rules[i * n + j] =
+        (Math.abs(P.z - Q.z) < 1.5 && Math.abs(P.x - Q.x) > 1.5 ? ROW : 0) |
+        (P.x + 1.5 < Q.x ? RIGHT : 0) |
+        (Q.x + 1.5 < P.x ? LEFT : 0) |
+        (P.z + 1.5 < Q.z ? BELOW : 0) |
+        (Q.z + 1.5 < P.z ? ABOVE : 0) |
+        (bz > 2 * bx && bz > 2 ? STACKED : 0) |
+        (bx > 2 * bz && bx > 2 ? LEVEL : 0);
+    })
+  );
   // How much the bench's order counts. It gives way to a drawing without
   // crossings.
   let loyal = 1;
   const pairCost = (i: number, j: number) => {
-    const a = boxOf(i),
-      b = boxOf(j);
+    const a = i * 4,
+      b = j * 4;
     let cost = 0;
-    const ox = Math.min(a[2], b[2]) - Math.max(a[0], b[0]),
-      oz = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
-    if (ox > 0 && oz > 0) cost += 100 + ox * oz * 10;
-    const P = c.parts[i],
-      Q = c.parts[j];
+    const ox = Math.min(room[a + 2], room[b + 2]) - Math.max(room[a], room[b]);
+    if (ox > 0) {
+      const oz =
+        Math.min(room[a + 3], room[b + 3]) - Math.max(room[a + 1], room[b + 1]);
+      if (oz > 0) cost += 100 + ox * oz * 10;
+    }
+    const rule = rules[i * n + j];
+    if (!rule) return cost;
+    const dx = X[j] - X[i],
+      dz = Z[j] - Z[i];
     // Neighbors in a row on the bench never end up one above the other.
-    if (
-      Math.abs(P.z - Q.z) < 1.5 &&
-      Math.abs(P.x - Q.x) > 1.5 &&
-      at[i].x === at[j].x
-    )
+    if (rule & ROW && dx === 0) cost += 30 * loyal;
+    if ((rule & RIGHT && dx < 0) || (rule & LEFT && dx > 0)) cost += 30 * loyal;
+    if ((rule & BELOW && dz < 0) || (rule & ABOVE && dz > 0))
       cost += 30 * loyal;
-    if (P.x + 1.5 < Q.x && at[i].x > at[j].x) cost += 30 * loyal;
-    if (Q.x + 1.5 < P.x && at[j].x > at[i].x) cost += 30 * loyal;
-    if (P.z + 1.5 < Q.z && at[i].z > at[j].z) cost += 30 * loyal;
-    if (Q.z + 1.5 < P.z && at[j].z > at[i].z) cost += 30 * loyal;
     // Parts stacked on the bench stay stacked; parts side by side stay so.
-    const bx = Math.abs(Q.x - P.x),
-      bz = Math.abs(Q.z - P.z),
-      sx = Math.abs(at[j].x - at[i].x),
-      sz = Math.abs(at[j].z - at[i].z);
-    if (bz > 2 * bx && bz > 2 && sx > sz) cost += 10 * loyal;
-    if (bx > 2 * bz && bx > 2 && sz > sx) cost += 10 * loyal;
+    if (rule & (STACKED | LEVEL)) {
+      const sx = Math.abs(dx),
+        sz = Math.abs(dz);
+      if (rule & STACKED ? sx > sz : sz > sx) cost += 10 * loyal;
+    }
     return cost;
   };
-  const local = (i: number) => {
+  const astray = (i: number) =>
+    (Math.abs(X[i] - homeX[i]) + Math.abs(Z[i] - homeZ[i])) * 0.04;
+  // What part i adds to the cost, and the cost of the whole sheet. No term is
+  // negative, so both give up once they reach `stop`.
+  const local = (i: number, stop = Infinity) => {
     let s = 0;
     for (const l of mine[i]) s += wireCost(l);
-    for (let j = 0; j < n; j++) if (j !== i) s += pairCost(i, j);
-    s +=
-      (Math.abs(at[i].x - home[i][0]) + Math.abs(at[i].z - home[i][1])) * 0.04;
-    return s;
+    for (let j = 0; j < n; j++) {
+      if (s >= stop) return s;
+      if (j !== i) s += pairCost(i, j);
+    }
+    return s + astray(i);
   };
-  const total = () => {
+  const total = (stop = Infinity) => {
     let s = 0;
     for (const l of links) s += wireCost(l);
     for (let i = 0; i < n; i++) {
+      if (s >= stop) return s;
       for (let j = i + 1; j < n; j++) s += pairCost(i, j);
-      s +=
-        (Math.abs(at[i].x - home[i][0]) + Math.abs(at[i].z - home[i][1])) *
-        0.04;
+      s += astray(i);
     }
     return s;
   };
@@ -402,28 +485,35 @@ export function tidy(c: Circuit, keep = false): Circuit {
   const sweep = c.parts
     .map((_, i) => i)
     .sort((a, b) => c.parts[a].x - c.parts[b].x);
+  const upturned = c.parts.map((p) =>
+    model(p.k) === 'board' ? [0] : [0, 2, 4, 6]
+  );
   const polish = () => {
     for (let pass = 0; pass < 8; pass++) {
       let moved = false;
       for (const i of sweep) {
         if (!free[i]) continue;
-        const start = { ...at[i] };
-        let best = { ...start },
+        const x = X[i],
+          z = Z[i],
+          q0 = pose[i];
+        let bx = x,
+          bz = z,
+          bq = q0,
           score = local(i) - 1e-6;
-        const turns = model(c.parts[i].k) === 'board' ? [0] : [0, 90, 180, 270];
-        for (const r of turns)
+        for (const q of upturned[i])
           for (let dx = -span; dx <= span; dx++)
             for (let dz = -span; dz <= span; dz++) {
-              at[i] = { x: start.x + dx * G, z: start.z + dz * G, r };
-              const s = local(i);
+              put(i, x + dx * G, z + dz * G, q);
+              const s = local(i, score);
               if (s < score) {
                 score = s;
-                best = { ...at[i] };
+                bx = X[i];
+                bz = Z[i];
+                bq = q;
               }
             }
-        at[i] = best;
-        if (best.x !== start.x || best.z !== start.z || best.r !== start.r)
-          moved = true;
+        put(i, bx, bz, bq);
+        if (bx !== x || bz !== z || bq !== q0) moved = true;
       }
       // Then slide groups held together by straight wires, so a row of aligned
       // parts can line up with another without breaking its own wires.
@@ -435,49 +525,28 @@ export function tidy(c: Circuit, keep = false): Circuit {
           for (const l of mine[group[h]]) {
             const other = l[0] === group[h] ? l[2] : l[0];
             if (!free[other] || group.includes(other)) continue;
-            const [pa, a, pb, b] = l,
-              ka = c.parts[pa].k,
-              kb = c.parts[pb].k;
-            if (
-              !bends(
-                pinAt(ka, at[pa], a),
-                outward(ka, at[pa], a),
-                pinAt(kb, at[pb], b),
-                outward(kb, at[pb], b)
-              )
-            )
-              group.push(other);
+            if (!turnsOf(l)) group.push(other);
           }
         const key = [...group].sort((a, b) => a - b).join();
         if (group.length < 2 || group.length === n || tried.has(key)) continue;
         tried.add(key);
-        const start = group.map((g) => ({ ...at[g] }));
+        const start = group.map((g) => [X[g], Z[g]]);
+        const slide = (dx: number, dz: number) =>
+          group.forEach((g, k) =>
+            put(g, start[k][0] + dx * G, start[k][1] + dz * G, pose[g])
+          );
         let best = [0, 0],
           score = total() - 1e-6;
         for (let dx = -span; dx <= span; dx++)
           for (let dz = -span; dz <= span; dz++) {
-            group.forEach(
-              (g, k) =>
-                (at[g] = {
-                  ...start[k],
-                  x: start[k].x + dx * G,
-                  z: start[k].z + dz * G
-                })
-            );
-            const s = total();
+            slide(dx, dz);
+            const s = total(score);
             if (s < score) {
               score = s;
               best = [dx, dz];
             }
           }
-        group.forEach(
-          (g, k) =>
-            (at[g] = {
-              ...start[k],
-              x: start[k].x + best[0] * G,
-              z: start[k].z + best[1] * G
-            })
-        );
+        slide(best[0], best[1]);
         if (best[0] || best[1]) moved = true;
       }
       if (!moved) break;
@@ -489,145 +558,203 @@ export function tidy(c: Circuit, keep = false): Circuit {
   // When the shortest wires cross, look for places, turns and mirror images
   // that let every net run clear. Straight lines between terminals stand in
   // for the wires while searching, because a circuit that can be drawn
-  // without crossings can be drawn so with straight lines. The router then
-  // judges each candidate.
+  // without crossings can be drawn so with straight lines. The search starts
+  // from such a drawing, and the router judges each candidate. Every loop is
+  // bounded by a count, never by a clock, so a circuit always gets the same
+  // sheet.
   const untangle = () => {
     const routed = (retries: number) =>
-      routeSheet(c, new Map(c.parts.map((p, i) => [p.id, at[i]])), retries);
+      routeSheet(
+        c,
+        new Map(
+          c.parts.map((p, i) => [
+            p.id,
+            { x: X[i], z: Z[i], r: (pose[i] >> 1) * 90, f: !!(pose[i] & 1) }
+          ])
+        ),
+        retries
+      );
     // A symbol on top of another hides a crossing instead of avoiding it, so
     // it counts as one.
     const clash = (i: number) => {
-      const a = form(i).box;
-      let n = 0;
-      for (let j = 0; j < at.length; j++) {
+      const a = forms[i][pose[i]].box;
+      let k = 0;
+      for (let j = 0; j < n; j++) {
         if (j === i || !(free[i] || free[j])) continue;
-        const b = form(j).box,
-          dx = at[j].x - at[i].x,
-          dz = at[j].z - at[i].z;
+        const b = forms[j][pose[j]].box,
+          dx = X[j] - X[i],
+          dz = Z[j] - Z[i];
         if (
           a[0] < b[2] + dx &&
           b[0] + dx < a[2] &&
           a[1] < b[3] + dz &&
           b[1] + dz < a[3]
         )
-          n++;
+          k++;
       }
-      return n;
+      return k;
     };
-    const clashes = () => at.reduce((s, _, i) => s + clash(i), 0) / 2;
+    const clashes = () => {
+      let k = 0;
+      for (let i = 0; i < n; i++) k += clash(i);
+      return k / 2;
+    };
     if (!routed(0).crossings && !clashes()) return;
     const grouped = nets(c).map((net) =>
-      net.pins.map((t) => {
-        const [id, j] = t.split('.');
-        return [index.get(id)!, +j] as const;
-      })
-    );
+        net.pins.map((t) => {
+          const [id, j] = t.split('.');
+          return [index.get(id)!, +j] as const;
+        })
+      ),
+      m = grouped.length,
+      all = grouped.map((_, g) => g);
     const parts = grouped.map((g) => new Set(g.map((q) => q[0])));
-    const touching = c.parts.map((_, i) =>
-      grouped.map((_, g) => g).filter((g) => parts[g].has(i))
-    );
-    // Each net as the shortest tree over points just outside its terminals.
-    const spans = (g: number) => {
-      const ends = grouped[g].map(([i, j]) => {
-        const { pins, out } = form(i);
-        return [
-          at[i].x + pins[j][0] + out[j][0] * 0.4,
-          at[i].z + pins[j][1] + out[j][1] * 0.4
-        ] as P;
-      });
-      return web(ends);
-    };
-    // Lines that cross, or pass too close for wires on the grid to fit.
-    const apart = (s: number[], x: number, z: number) => {
-      const ux = s[2] - s[0],
-        uz = s[3] - s[1],
-        l = ux * ux + uz * uz,
-        t = l
-          ? Math.max(0, Math.min(1, ((x - s[0]) * ux + (z - s[1]) * uz) / l))
-          : 0,
-        dx = x - s[0] - t * ux,
-        dz = z - s[1] - t * uz;
-      return dx * dx + dz * dz;
-    };
-    const cut = (a: number[], b: number[], gap = 0.45) => {
-      if (
-        Math.max(a[0], a[2]) + gap < Math.min(b[0], b[2]) ||
-        Math.max(b[0], b[2]) + gap < Math.min(a[0], a[2]) ||
-        Math.max(a[1], a[3]) + gap < Math.min(b[1], b[3]) ||
-        Math.max(b[1], b[3]) + gap < Math.min(a[1], a[3])
-      )
-        return false;
-      const area = (s: number[], x: number, z: number) =>
-        (s[2] - s[0]) * (z - s[1]) - (s[3] - s[1]) * (x - s[0]);
-      if (
-        area(a, b[0], b[1]) * area(a, b[2], b[3]) <= 0 &&
-        area(b, a[0], a[1]) * area(b, a[2], a[3]) <= 0
-      )
-        return true;
-      const near = gap * gap;
-      return (
-        apart(a, b[0], b[1]) < near ||
-        apart(a, b[2], b[3]) < near ||
-        apart(b, a[0], a[1]) < near ||
-        apart(b, a[2], a[3]) < near
-      );
-    };
-    let lines = grouped.map((_, g) => spans(g));
-    const owner = c.parts.map((p) =>
+    const touching = c.parts.map((_, i) => all.filter((g) => parts[g].has(i)));
+    const owner = c.parts.map((p, i) =>
       catalog[p.k].pins.map((_, j) =>
-        grouped.findIndex((g) =>
-          g.some(([q, m]) => c.parts[q] === p && m === j)
-        )
+        grouped.findIndex((g) => g.some(([q, k]) => q === i && k === j))
       )
     );
+    // Each net as the shortest tree over points just outside its terminals:
+    // lines from `from[g]` up to `from[g + 1]`, four numbers each.
+    const from = [0];
+    for (const g of grouped) from.push(from.at(-1)! + g.length - 1);
+    const line = new Float64Array(from[m] * 4),
+      most = Math.max(...grouped.map((g) => g.length)),
+      endX = new Float64Array(most),
+      endZ = new Float64Array(most),
+      reached = new Uint8Array(most),
+      gap = new Float64Array(most),
+      via = new Uint16Array(most);
+    const string = (g: number) => {
+      const pins = grouped[g],
+        k = pins.length;
+      for (let e = 0; e < k; e++) {
+        const i = pins[e][0],
+          p = base[i] + pose[i] * count[i] + pins[e][1];
+        endX[e] = X[i] + pinX[p] + outX[p] * 0.4;
+        endZ[e] = Z[i] + pinZ[p] + outZ[p] * 0.4;
+        reached[e] = 0;
+        gap[e] = Infinity;
+      }
+      let v = 0,
+        w = from[g] * 4;
+      for (let e = 1; e < k; e++) {
+        reached[v] = 1;
+        let next = -1;
+        for (let u = 0; u < k; u++) {
+          if (reached[u]) continue;
+          const dx = endX[u] - endX[v],
+            dz = endZ[u] - endZ[v],
+            d = dx * dx + dz * dz;
+          if (d < gap[u]) {
+            gap[u] = d;
+            via[u] = v;
+          }
+          if (next < 0 || gap[u] < gap[next]) next = u;
+        }
+        line[w++] = endX[via[next]];
+        line[w++] = endZ[via[next]];
+        line[w++] = endX[next];
+        line[w++] = endZ[next];
+        v = next;
+      }
+    };
+    const redo = () => all.forEach(string);
+    // Lines of net g that cross or crowd a line of net h.
+    const between = (g: number, h: number) => {
+      let k = 0;
+      for (let a = from[g] * 4; a < from[g + 1] * 4; a += 4)
+        for (let b = from[h] * 4; b < from[h + 1] * 4; b += 4)
+          if (
+            crowds(
+              line[a],
+              line[a + 1],
+              line[a + 2],
+              line[a + 3],
+              line[b],
+              line[b + 1],
+              line[b + 2],
+              line[b + 3]
+            )
+          )
+            k++;
+      return k;
+    };
+    // Places where net g runs through symbol i or a terminal it doesn't own.
     const through = (g: number, i: number) => {
-      const { x, z } = at[i],
-        { pins, out, half, box } = form(i),
-        [hx, hz] = half;
-      let n = 0;
-      for (const a of lines[g]) {
+      const x = X[i],
+        z = Z[i],
+        { box, half } = forms[i][pose[i]],
+        [hx, hz] = half,
+        x0 = x + box[0] - 0.8,
+        z0 = z + box[1] - 0.8,
+        x1 = x + box[2] + 0.8,
+        z1 = z + box[3] + 0.8,
+        p0 = base[i] + pose[i] * count[i],
+        mine = owner[i];
+      let k = 0;
+      for (let a = from[g] * 4; a < from[g + 1] * 4; a += 4) {
+        const ax = line[a],
+          az = line[a + 1],
+          bx = line[a + 2],
+          bz = line[a + 3];
         if (
-          Math.max(a[0], a[2]) < x + box[0] - 0.8 ||
-          Math.min(a[0], a[2]) > x + box[2] + 0.8 ||
-          Math.max(a[1], a[3]) < z + box[1] - 0.8 ||
-          Math.min(a[1], a[3]) > z + box[3] + 0.8
+          (ax < x0 && bx < x0) ||
+          (ax > x1 && bx > x1) ||
+          (az < z0 && bz < z0) ||
+          (az > z1 && bz > z1)
         )
           continue;
         if (
-          cut(a, [x - hx, z - hz, x + hx, z + hz], 0) ||
-          cut(a, [x - hx, z + hz, x + hx, z - hz], 0)
+          crosses(ax, az, bx, bz, x - hx, z - hz, x + hx, z + hz) ||
+          crosses(ax, az, bx, bz, x - hx, z + hz, x + hx, z - hz)
         )
-          n++;
+          k++;
         // Every terminal reaches out of the body and blocks other nets.
-        for (let j = 0; j < pins.length; j++) {
-          if (owner[i][j] === g) continue;
-          const px = x + pins[j][0],
-            pz = z + pins[j][1],
-            [ox, oz] = out[j];
-          if (cut(a, [px - ox, pz - oz, px + ox * 0.35, pz + oz * 0.35])) n++;
+        for (let j = 0; j < mine.length; j++) {
+          if (mine[j] === g) continue;
+          const px = x + pinX[p0 + j],
+            pz = z + pinZ[p0 + j],
+            ox = outX[p0 + j],
+            oz = outZ[p0 + j];
+          if (
+            crowds(
+              ax,
+              az,
+              bx,
+              bz,
+              px - ox,
+              pz - oz,
+              px + ox * 0.35,
+              pz + oz * 0.35
+            )
+          )
+            k++;
         }
       }
-      return n;
+      return k;
     };
-    // Lines of the given nets that cross another line or run through a
-    // symbol, plus any line through the given parts.
-    const tangles = (list: number[], bodies: number[]) => {
-      let n = 0;
-      for (const g of list) {
-        for (let h = 0; h < lines.length; h++) {
-          if (h === g || (h < g && list.includes(h))) continue;
-          for (const a of lines[g])
-            for (const b of lines[h]) if (cut(a, b)) n++;
+    // Tangles of the given nets with every other net and symbol, plus those of
+    // any net with the given parts. Gives up beyond `most`.
+    const listed = new Uint8Array(m);
+    const tangles = (list: number[], bodies: number[], most = Infinity) => {
+      let k = 0;
+      for (const g of list) listed[g] = 1;
+      count: {
+        for (const g of list) {
+          for (let h = 0; h < m; h++)
+            if (h !== g && !(h < g && listed[h])) k += between(g, h);
+          if (k > most) break count;
+          for (let i = 0; i < n; i++) k += through(g, i);
+          if (k > most) break count;
         }
-        for (let i = 0; i < c.parts.length; i++) n += through(g, i);
+        for (const i of bodies)
+          for (let g = 0; g < m; g++) if (!listed[g]) k += through(g, i);
       }
-      for (const i of bodies)
-        for (let g = 0; g < lines.length; g++)
-          if (!list.includes(g)) n += through(g, i);
-      return n;
+      for (const g of list) listed[g] = 0;
+      return k;
     };
-    const all = grouped.map((_, g) => g);
-    const redo = () => (lines = all.map(spans));
     // Closes gaps and straightens wires without adding a tangle.
     const tighten = () => {
       loyal = 1;
@@ -637,65 +764,76 @@ export function tidy(c: Circuit, keep = false): Circuit {
         let changed = false,
           knots = tangles(all, []) + clashes(),
           cost = total();
-        for (const axis of ['x', 'z'] as const)
-          for (const v of new Set(at.map((q) => q[axis]))) {
+        for (const axis of [X, Z])
+          for (const v of new Set(axis)) {
             // Everything beyond a line moves in together.
-            const far = at.flatMap((q, i) => (q[axis] >= v ? [i] : []));
+            const far: number[] = [];
+            for (let i = 0; i < n; i++) if (axis[i] >= v) far.push(i);
             if (far.length === n || !far.every((i) => free[i])) continue;
-            for (const step of [16, 8, 4, 2, 1]) {
-              const old = at.slice();
+            const shift = (d: number) => {
               for (const i of far)
-                at[i] = { ...at[i], [axis]: at[i][axis] - step * G };
-              redo();
-              const s = total(),
-                k = tangles(all, []) + clashes();
-              if (k <= knots && s < cost - 1e-6) {
-                knots = k;
-                cost = s;
-                changed = true;
-              } else {
-                old.forEach((q, i) => (at[i] = q));
+                put(
+                  i,
+                  axis === X ? X[i] + d : X[i],
+                  axis === Z ? Z[i] + d : Z[i],
+                  pose[i]
+                );
+            };
+            for (const step of [16, 8, 4, 2, 1]) {
+              shift(-step * G);
+              const s = total(cost - 1e-6);
+              if (s < cost - 1e-6) {
                 redo();
-              }
-            }
-          }
-        for (const i of movable) {
-          const start = at[i],
-            weigh = () =>
-              (tangles(touching[i], [i]) + clash(i)) * 1000 + local(i);
-          let pick = start,
-            low = weigh() - 1e-6;
-          for (const pose of poses[i])
-            for (const dx of strides)
-              for (const dz of strides) {
-                at[i] = { x: start.x + dx * G, z: start.z + dz * G, ...pose };
-                // Skip the lines when the place alone is already worse.
-                if (local(i) >= low) continue;
-                for (const g of touching[i]) lines[g] = spans(g);
-                const s = weigh();
-                if (s < low) {
-                  low = s;
-                  pick = at[i];
+                const k = clashes() + tangles(all, [], knots);
+                if (k <= knots) {
+                  knots = k;
+                  cost = s;
+                  changed = true;
+                  continue;
                 }
               }
-          at[i] = pick;
-          for (const g of touching[i]) lines[g] = spans(g);
-          if (pick !== start) changed = true;
+              shift(step * G);
+            }
+          }
+        redo();
+        for (const i of movable) {
+          const x = X[i],
+            z = Z[i],
+            q0 = pose[i];
+          let bx = x,
+            bz = z,
+            bq = q0,
+            low =
+              (tangles(touching[i], [i]) + clash(i)) * 1000 + local(i) - 1e-6;
+          for (const q of poses[i])
+            for (const dx of strides)
+              for (const dz of strides) {
+                put(i, x + dx * G, z + dz * G, q);
+                // Skip the lines when the place alone is already worse.
+                const s = local(i, low);
+                if (s >= low) continue;
+                const spare = (low - s) / 1000,
+                  k = clash(i);
+                if (k > spare) continue;
+                for (const g of touching[i]) string(g);
+                const t = (tangles(touching[i], [i], spare - k) + k) * 1000 + s;
+                if (t < low) {
+                  low = t;
+                  bx = X[i];
+                  bz = Z[i];
+                  bq = q;
+                }
+              }
+          put(i, bx, bz, bq);
+          for (const g of touching[i]) string(g);
+          if (bx !== x || bz !== z || bq !== q0) changed = true;
         }
         if (!changed) break;
       }
     };
-    const poses = c.parts.map((p) => {
-      const turns = model(p.k) === 'board' ? [0] : [0, 90, 180, 270];
-      return turns.flatMap((r) =>
-        flips(p.k)
-          ? [
-              { r, f: false },
-              { r, f: true }
-            ]
-          : [{ r, f: false }]
-      );
-    });
+    const poses = c.parts.map((p, i) =>
+      upturned[i].flatMap((q) => (flips(p.k) ? [q, q + 1] : [q]))
+    );
     const score = () => {
       const r = routed(40),
         knots = r.crossings + clashes();
@@ -704,146 +842,292 @@ export function tidy(c: Circuit, keep = false): Circuit {
         s: knots * 1000 + r.effort * 0.4 + total()
       };
     };
-    const clean = planar(c, nets(c), around);
-    let kept = at.map((q) => ({ ...q })),
-      best = score().s,
-      fewest = Infinity,
+    const least = fewest(c),
+      clean = !least;
+    let kept = save(),
+      { knots: worst, s: best } = score(),
+      fewestKnots = Infinity,
       closest = kept,
       found = 0;
+    // The plane drawing itself, turned and mirrored to suit the bench best.
+    const plan =
+      clean && free.every(Boolean) ? embed(c, nets(c), around) : undefined;
+    const drawn = (scale: number) => {
+      let area = 0;
+      for (let i = 0; i < n; i++)
+        area +=
+          (room[i * 4 + 2] - room[i * 4]) * (room[i * 4 + 3] - room[i * 4 + 1]);
+      const size = Math.sqrt(area) * scale;
+      let low = Infinity,
+        pick = save();
+      loyal = 0.4;
+      for (let way = 0; way < 32; way++) {
+        const a = ((way >> 1) * Math.PI) / 8,
+          s = way & 1 ? -1 : 1,
+          spot = ([x, z]: number[]) => [
+            (x * Math.cos(a) - z * s * Math.sin(a)) * size,
+            (x * Math.sin(a) + z * s * Math.cos(a)) * size
+          ];
+        const goals = plan!.nets.map(spot);
+        for (const i of movable) {
+          const [x, z] = spot(plan!.parts[i]).map(snap);
+          let near = Infinity,
+            turned = 0;
+          for (const q of poses[i]) {
+            let d = 0;
+            owner[i].forEach((g, j) => {
+              if (g < 0) return;
+              const p = base[i] + q * count[i] + j;
+              d += Math.hypot(
+                x + pinX[p] + outX[p] - goals[g][0],
+                z + pinZ[p] + outZ[p] - goals[g][1]
+              );
+            });
+            if (d < near - 1e-9) {
+              near = d;
+              turned = q;
+            }
+          }
+          put(i, x, z, turned);
+        }
+        redo();
+        const cost = (tangles(all, []) + clashes()) * 40 + total() * 0.5;
+        if (cost < low) {
+          low = cost;
+          pick = save();
+        }
+      }
+      return pick;
+    };
+    // Sizes to draw it at and how much heat to give each, tried twice over.
+    const sizes = [
+        [1.5, 8],
+        [2, 8],
+        [1, 20],
+        [2.5, 8],
+        [1.25, 20],
+        [3, 20]
+      ],
+      leads = plan ? sizes.length * 2 : 0;
     const home = kept,
       // Without a clean drawing to find, a short search still thins them out.
       tries = clean ? 80 : 6,
       // Fewer on a big sheet, where each one takes longer.
-      runs = Math.max(1, Math.min(tries, Math.round(9000 / n ** 2))),
-      rounds = Math.min(16000, 1500 * movable.length);
+      runs = Math.max(1, Math.min(tries, Math.round(9000 / n ** 2)));
+    // A small sheet has time for a second drawing to choose from.
+    const enough = n < 12 ? 2 : 1;
+    // Tangles between each two nets and of each net with each symbol, kept as
+    // parts move so that only what a move touches is counted again.
+    const pairs = new Uint16Array(m * m),
+      bodied = new Uint16Array(m * n),
+      newPairs = new Uint16Array(m * m),
+      newBodied = new Uint16Array(m * n),
+      undo = new Float64Array(line.length);
     for (
-      let run = 0;
-      run < runs && found < (run < 4 && n < 12 ? 2 : 1);
-      run++
+      let go = 0;
+      go < leads + runs && (plan ? found < enough : worst > least);
+      go++
     ) {
-      // Start from the bench's order, or carry on from the best so far.
-      const again = run > 2 && run % 2 === 1;
-      (again ? closest : home).forEach((q, i) => (at[i] = { ...q }));
-      loyal = run < 3 ? 1 : run % 3 ? 0.1 : 0.4;
+      // Start from the plane drawing, wider each time. Then from the bench's
+      // order, or carry on from the best so far.
+      const lead = go < leads,
+        run = go - leads,
+        again = !lead && run > 2 && run % 2 === 1;
+      const [size, warmth] = sizes[go % sizes.length];
+      if (lead) load(drawn(size));
+      else load(again ? closest : home);
+      loyal = lead ? 0.1 : run < 3 ? 1 : run % 3 ? 0.1 : 0.4;
+      const rounds = Math.min(lead ? 6000 : 16000, 1500 * movable.length);
       redo();
+      let left = 0;
+      for (let g = 0; g < m; g++) {
+        for (let h = g + 1; h < m; h++)
+          left += pairs[g * m + h] = pairs[h * m + g] = between(g, h);
+        for (let i = 0; i < n; i++) left += bodied[g * n + i] = through(g, i);
+      }
       let now = 0,
         low = Infinity,
-        lowest = at.slice(),
-        left = tangles(all, []);
-      const wide = 8 + (run % 5) * 3,
-        hot = again ? 8 + (run % 4) * 6 : 10 + (run % 4) * 12;
+        lowest = save();
+      const wide = lead ? 8 : 8 + (run % 5) * 3,
+        hot = lead ? warmth : again ? 8 + (run % 4) * 6 : 10 + (run % 4) * 12;
       for (let t = 0; t < rounds; t++) {
         // Free of tangles late on: tightening does the rest.
-        if (!left && t > rounds * 0.6 && !clashes()) {
+        if (!left && t > rounds * 0.05 && !clashes()) {
           low = Infinity;
           break;
         }
         const heat = hot * (1 - t / rounds) ** 3 + 0.05,
           i = movable[Math.floor(random() * movable.length)],
           reach = 1 + wide * (1 - t / rounds),
-          old = at[i],
-          lined = lines,
-          pose =
+          ix = X[i],
+          iz = Z[i],
+          iq = pose[i],
+          q =
             random() < 0.35
               ? poses[i][Math.floor(random() * poses[i].length)]
-              : { r: old.r, f: old.f };
+              : iq;
         // Swapping two parts gets past a neighbor that is in the way.
         const j =
             random() < 0.12
               ? movable[Math.floor(random() * movable.length)]
               : i,
-          other = at[j];
-        const nearby =
-            j === i
-              ? touching[i]
-              : [...new Set([...touching[i], ...touching[j]])],
-          bodies = j === i ? [i] : [i, j],
-          weigh = () => {
-            knots = tangles(nearby, bodies);
-            let s = knots * 40 + local(i) * 0.5;
-            if (j !== i) s += local(j) * 0.5;
-            return s;
-          };
+          swap = j !== i,
+          jx = X[j],
+          jz = Z[j],
+          jq = pose[j];
+        const nearby = swap
+          ? [...new Set([...touching[i], ...touching[j]])]
+          : touching[i];
         let knots = 0;
-        const before = weigh(),
-          untied = knots;
-        if (j !== i) {
-          at[i] = { ...old, x: other.x, z: other.z };
-          at[j] = { ...other, x: old.x, z: old.z };
-        } else
-          at[i] = {
-            x: old.x + Math.round((random() - 0.5) * 2 * reach) * G,
-            z: old.z + Math.round((random() - 0.5) * 2 * reach) * G,
-            ...pose
-          };
-        lines = lined.slice();
-        for (const g of nearby) lines[g] = spans(g);
-        const change = weigh() - before;
-        if (change <= 0 || random() < Math.exp(-change / heat)) {
+        for (const g of nearby) listed[g] = 1;
+        for (const g of nearby) {
+          for (let h = 0; h < m; h++)
+            if (h !== g && !(h < g && listed[h])) knots += pairs[g * m + h];
+          for (let p = 0; p < n; p++) knots += bodied[g * n + p];
+        }
+        for (let g = 0; g < m; g++)
+          if (!listed[g])
+            knots += bodied[g * n + i] + (swap ? bodied[g * n + j] : 0);
+        const untied = knots;
+        let before = knots * 40 + local(i) * 0.5;
+        if (swap) before += local(j) * 0.5;
+        if (swap) {
+          put(i, jx, jz, iq);
+          put(j, ix, iz, jq);
+        } else {
+          const x = ix + Math.round((random() - 0.5) * 2 * reach) * G;
+          put(i, x, iz + Math.round((random() - 0.5) * 2 * reach) * G, q);
+        }
+        const near = local(i) * 0.5,
+          far = swap ? local(j) * 0.5 : 0;
+        // The move is judged as tangles are counted, so a bad one stops early.
+        let change = 0,
+          luck = -1;
+        const passes = () => {
+          change = knots * 40 + near + far - before;
+          if (change <= 0) return true;
+          if (luck < 0) luck = random();
+          return luck < Math.exp(-change / heat);
+        };
+        knots = 0;
+        let ok = passes();
+        if (ok) {
+          for (const g of nearby) {
+            for (let a = from[g] * 4; a < from[g + 1] * 4; a++)
+              undo[a] = line[a];
+            string(g);
+          }
+          count: {
+            for (const g of nearby) {
+              const start = knots;
+              for (let h = 0; h < m; h++)
+                if (h !== g && !(h < g && listed[h]))
+                  knots += newPairs[g * m + h] = between(g, h);
+              if (knots > start && !(ok = passes())) break count;
+              const middle = knots;
+              for (let p = 0; p < n; p++)
+                knots += newBodied[g * n + p] = through(g, p);
+              if (knots > middle && !(ok = passes())) break count;
+            }
+            const start = knots;
+            for (let g = 0; g < m; g++) {
+              if (listed[g]) continue;
+              knots += newBodied[g * n + i] = through(g, i);
+              if (swap) knots += newBodied[g * n + j] = through(g, j);
+            }
+            if (knots > start) ok = passes();
+          }
+          if (!ok)
+            for (const g of nearby)
+              for (let a = from[g] * 4; a < from[g + 1] * 4; a++)
+                line[a] = undo[a];
+        }
+        if (ok) {
+          for (const g of nearby) {
+            for (let h = 0; h < m; h++)
+              if (h !== g && !(h < g && listed[h]))
+                pairs[g * m + h] = pairs[h * m + g] = newPairs[g * m + h];
+            for (let p = 0; p < n; p++)
+              bodied[g * n + p] = newBodied[g * n + p];
+          }
+          for (let g = 0; g < m; g++) {
+            if (listed[g]) continue;
+            bodied[g * n + i] = newBodied[g * n + i];
+            if (swap) bodied[g * n + j] = newBodied[g * n + j];
+          }
           now += change;
           left += knots - untied;
           if (now < low - 1e-6 && t > rounds / 2) {
             low = now;
-            lowest = at.slice();
+            lowest[0].set(X);
+            lowest[1].set(Z);
+            lowest[2].set(pose);
           }
         } else {
-          at[i] = old;
-          if (j !== i) at[j] = other;
-          lines = lined;
+          put(i, ix, iz, iq);
+          if (swap) put(j, jx, jz, jq);
         }
+        for (const g of nearby) listed[g] = 0;
       }
-      if (low < Infinity) lowest.forEach((q, i) => (at[i] = q));
+      if (low < Infinity) load(lowest);
       redo();
       const knots = tangles(all, []) + clashes();
       // Routing is the slow part, so only promising places are routed.
-      if (knots >= fewest && knots) continue;
-      fewest = knots;
-      closest = at.map((q) => ({ ...q }));
+      if (knots >= fewestKnots && knots) continue;
+      fewestKnots = knots;
+      closest = save();
       // Tangled places are only a start for the next run while clean ones exist.
       if (knots && clean) continue;
       tighten();
       const { knots: crossed, s } = score();
       if (!crossed) found++;
-      if (s < best) {
+      if (crossed < worst || (crossed === worst && s < best)) {
+        worst = crossed;
         best = s;
-        kept = at.map((q) => ({ ...q }));
+        kept = save();
       }
     }
     loyal = 1;
-    kept.forEach((q, i) => (at[i] = q));
+    load(kept);
   };
   polish();
   // A short seeded annealing run escapes layouts where two parts would have
   // to move together, then the greedy pass settles the result.
   if (movable.length > 1) {
     let now = total(),
-      best = now,
-      keepAt = at.map((q) => ({ ...q }));
-    const rounds = 4000;
+      best = now;
+    const keepAt = save(),
+      rounds = 4000;
     for (let t = 0; t < rounds; t++) {
       const heat = 3 * (1 - t / rounds) + 0.05,
         i = movable[Math.floor(random() * movable.length)],
-        old = at[i];
-      at[i] = {
-        x: old.x + Math.round((random() - 0.5) * 12) * G,
-        z: old.z + Math.round((random() - 0.5) * 12) * G,
-        r:
-          model(c.parts[i].k) === 'board'
-            ? 0
-            : random() < 0.3
-              ? [0, 90, 180, 270][Math.floor(random() * 4)]
-              : old.r
-      };
+        x = X[i],
+        z = Z[i],
+        q = pose[i],
+        nx = x + Math.round((random() - 0.5) * 12) * G,
+        nz = z + Math.round((random() - 0.5) * 12) * G;
+      put(
+        i,
+        nx,
+        nz,
+        upturned[i].length === 1
+          ? 0
+          : random() < 0.3
+            ? Math.floor(random() * 4) * 2
+            : q
+      );
       const next = total();
       if (next <= now || random() < Math.exp((now - next) / heat)) {
         now = next;
         if (now < best - 1e-6) {
           best = now;
-          keepAt = at.map((q) => ({ ...q }));
+          keepAt[0].set(X);
+          keepAt[1].set(Z);
+          keepAt[2].set(pose);
         }
-      } else at[i] = old;
+      } else put(i, x, z, q);
     }
-    keepAt.forEach((q, i) => (at[i] = q));
+    load(keepAt);
     polish();
   }
   if (movable.length > 1) untangle();
@@ -851,17 +1135,9 @@ export function tidy(c: Circuit, keep = false): Circuit {
   let mx = 0,
     mz = 0;
   if (free.every(Boolean)) {
-    const boxes = c.parts.map((_, i) => boxOf(i));
-    mx = snap(
-      (Math.min(...boxes.map((b) => b[0])) +
-        Math.max(...boxes.map((b) => b[2]))) /
-        2
-    );
-    mz = snap(
-      (Math.min(...boxes.map((b) => b[1])) +
-        Math.max(...boxes.map((b) => b[3]))) /
-        2
-    );
+    const side = (k: number) => room.filter((_, i) => i % 4 === k);
+    mx = snap((Math.min(...side(0)) + Math.max(...side(2))) / 2);
+    mz = snap((Math.min(...side(1)) + Math.max(...side(3))) / 2);
   }
   return {
     ...c,
@@ -869,14 +1145,87 @@ export function tidy(c: Circuit, keep = false): Circuit {
       free[i]
         ? {
             ...p,
-            sx: at[i].x - mx,
-            sz: at[i].z - mz,
-            sr: at[i].r,
-            sf: at[i].f || undefined
+            sx: X[i] - mx,
+            sz: Z[i] - mz,
+            sr: (pose[i] >> 1) * 90,
+            sf: pose[i] & 1 ? true : undefined
           }
         : p
     )
   };
+}
+// Whether two lines cross, given as end points.
+function crosses(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  cx: number,
+  cz: number,
+  dx: number,
+  dz: number
+) {
+  if (
+    (ax < cx && ax < dx && bx < cx && bx < dx) ||
+    (ax > cx && ax > dx && bx > cx && bx > dx) ||
+    (az < cz && az < dz && bz < cz && bz < dz) ||
+    (az > cz && az > dz && bz > cz && bz > dz)
+  )
+    return false;
+  const ux = bx - ax,
+    uz = bz - az,
+    vx = dx - cx,
+    vz = dz - cz;
+  return (
+    (ux * (cz - az) - uz * (cx - ax)) * (ux * (dz - az) - uz * (dx - ax)) <=
+      0 &&
+    (vx * (az - cz) - vz * (ax - cx)) * (vx * (bz - cz) - vz * (bx - cx)) <= 0
+  );
+}
+// Squared distance from a point to a line.
+function apart(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  x: number,
+  z: number
+) {
+  const ux = bx - ax,
+    uz = bz - az,
+    l = ux * ux + uz * uz,
+    t = l ? Math.max(0, Math.min(1, ((x - ax) * ux + (z - az) * uz) / l)) : 0,
+    dx = x - ax - t * ux,
+    dz = z - az - t * uz;
+  return dx * dx + dz * dz;
+}
+// Lines that cross, or pass too close for wires on the grid to fit.
+const slack = 0.45;
+function crowds(
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  cx: number,
+  cz: number,
+  dx: number,
+  dz: number
+) {
+  if (
+    Math.max(ax, bx) + slack < Math.min(cx, dx) ||
+    Math.max(cx, dx) + slack < Math.min(ax, bx) ||
+    Math.max(az, bz) + slack < Math.min(cz, dz) ||
+    Math.max(cz, dz) + slack < Math.min(az, bz)
+  )
+    return false;
+  const near = slack * slack;
+  return (
+    crosses(ax, az, bx, bz, cx, cz, dx, dz) ||
+    apart(ax, az, bx, bz, cx, cz) < near ||
+    apart(ax, az, bx, bz, dx, dz) < near ||
+    apart(cx, cz, dx, dz, ax, az) < near ||
+    apart(cx, cz, dx, dz, bx, bz) < near
+  );
 }
 // The shortest tree of straight lines over some points: [x0, z0, x1, z1] each.
 function web(ends: P[]) {
@@ -897,6 +1246,16 @@ function web(ends: P[]) {
     v = next;
   }
   return out;
+}
+// The fewest crossings to hope for: none, or one if there is no way around it.
+const floors = new WeakMap<Circuit, number>();
+function fewest(c: Circuit) {
+  let k = floors.get(c);
+  if (k === undefined) {
+    k = planar(c, nets(c), around) ? 0 : 1;
+    floors.set(c, k);
+  }
+  return k;
 }
 type Net = { pins: string[]; wires: number[] };
 export function nets(c: Circuit): Net[] {
@@ -929,6 +1288,9 @@ class Heap {
   vals: number[] = [];
   get size() {
     return this.vals.length;
+  }
+  clear() {
+    this.keys.length = this.vals.length = 0;
   }
   push(k: number, v: number) {
     const K = this.keys,
@@ -1113,7 +1475,9 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
     .sort((a, b) => a[1] - b[1])
     .map((a) => a[0]);
   const cost = new Float32Array(N * 4),
-    from = new Int32Array(N * 4);
+    from = new Int32Array(N * 4),
+    done = new Uint8Array(N * 4),
+    inTree = new Uint8Array(N);
   // Edge owners (horizontal from v to v+1, vertical from v to v+W), and the
   // nets that run through each node across and down the sheet.
   const hEdge = new Int32Array(N).fill(-1),
@@ -1122,15 +1486,16 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
     cols = new Int32Array(N).fill(-1),
     // Extra cost of nodes that wires have fought over.
     sore = new Float32Array(N);
-  const edge = (a: number, b: number): [Int32Array, number] =>
-    Math.abs(a - b) === 1 ? [hEdge, Math.min(a, b)] : [vEdge, Math.min(a, b)];
   const trees: Map<number, number[]>[] = [],
     efforts: number[] = [],
     // Connections that found no clear path.
     stuck: number[] = [];
+  const used: number[][] = list.map(() => []);
   const rip = (ni: number) => {
-    for (const layer of [hEdge, vEdge, rows, cols])
-      for (let v = 0; v < N; v++) if (layer[v] === ni) layer[v] = -1;
+    for (const v of used[ni])
+      for (const layer of [hEdge, vEdge, rows, cols])
+        if (layer[v] === ni) layer[v] = -1;
+    used[ni] = [];
   };
   // How far each node lies from the straight lines that would join a net.
   // Wires that keep to lines that don't cross pass every symbol on the side
@@ -1162,55 +1527,74 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
         )
       )
     ));
+  // Each net's terminals by node, with the way out of each, from left to right.
+  const ends = list.map((net) =>
+    net.pins
+      .map((t) => {
+        const [x, z] = pinPos(t);
+        return { x, z, v: node([x, z]), d: dirIndex(pinDir(t)) };
+      })
+      .sort((a, b) => a.x - b.x || a.z - b.z)
+  );
+  const heap = new Heap();
   const connect = (ni: number, toll: number, pull = 0) => {
     const lane = pull ? guide(ni) : undefined;
-
     let effort = 0;
     stuck[ni] = 0;
-    const net = list[ni],
-      adj = new Map<number, number[]>(),
-      pinNodes = new Map(net.pins.map((t) => [node(pinPos(t)), t]));
+    const adj = new Map<number, number[]>(),
+      way = new Map(ends[ni].map((e) => [e.v, e.d]));
     trees[ni] = adj;
-    const tree = new Set<number>();
+    const tree: number[] = [];
+    const join = (v: number) => {
+      if (inTree[v]) return;
+      inTree[v] = 1;
+      tree.push(v);
+    };
     const link = (a: number, b: number) => {
       if (a === b || adj.get(a)?.includes(b)) return;
       adj.set(a, [...(adj.get(a) || []), b]);
       adj.set(b, [...(adj.get(b) || []), a]);
     };
-    const remaining = [...net.pins];
     // Start from the leftmost terminal and grow toward the nearest one.
-    remaining.sort(
-      (a, b) => pinPos(a)[0] - pinPos(b)[0] || pinPos(a)[1] - pinPos(b)[1]
-    );
-    tree.add(node(pinPos(remaining.shift()!)));
+    const [first, ...remaining] = ends[ni];
+    join(first.v);
     while (remaining.length) {
-      const dist = (t: string) => {
-        const [px, pz] = pinPos(t);
-        let m = Infinity;
-        for (const v of tree) {
-          const [x, z] = toP(v);
-          m = Math.min(m, Math.abs(x - px) + Math.abs(z - pz));
+      let pick = 0,
+        closest = Infinity;
+      remaining.forEach((e, i) => {
+        const x = e.v % W,
+          z = (e.v - x) / W;
+        let d = Infinity;
+        for (const v of tree)
+          d = Math.min(
+            d,
+            Math.abs((v % W) - x) + Math.abs(Math.floor(v / W) - z)
+          );
+        if (d < closest) {
+          closest = d;
+          pick = i;
         }
-        return m;
-      };
-      remaining.sort((a, b) => dist(a) - dist(b));
-      const t = remaining.shift()!,
-        start = node(pinPos(t)),
-        d0 = dirIndex(pinDir(t));
-      if (tree.has(start)) continue;
+      });
+      const { v: start, d: d0 } = remaining.splice(pick, 1)[0];
+      if (inTree[start]) continue;
       cost.fill(Infinity);
-      from.fill(-1);
-      const heap = new Heap(),
-        s0 = start * 4 + d0;
+      done.fill(0);
+      heap.clear();
+      const s0 = start * 4 + d0;
       cost[s0] = 0;
+      from[s0] = -1;
       heap.push(0, s0);
       let goal = -1;
       while (heap.size) {
-        const st = heap.pop(),
-          v = st >> 2,
+        const st = heap.pop();
+        // Costs are rounded as they are stored, so a state can seem to beat
+        // itself. Passing through each one once keeps that from going on.
+        if (done[st]) continue;
+        done[st] = 1;
+        const v = st >> 2,
           dir = st & 3,
           here = cost[st];
-        if (st !== s0 && tree.has(v)) {
+        if (inTree[v]) {
           goal = st;
           break;
         }
@@ -1220,35 +1604,35 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
         for (let nd = 0; nd < 4; nd++) {
           if (nd === (dir ^ 1)) continue;
           if (crossing && nd !== dir) continue;
-          const m = v + steps[nd];
+          const m = v + steps[nd],
+            sn = m * 4 + nd;
           if (
             m < 0 ||
             m >= N ||
-            (nd < 2 && Math.floor(m / W) !== Math.floor(v / W))
+            (nd === 0 && m % W === 0) ||
+            (nd === 1 && v % W === 0)
           )
             continue;
           const b = block[m];
           if (b === -2 || (b >= 0 && b !== ni)) continue;
-          const [arr, e] = edge(v, m);
-          if (arr[e] >= 0) continue;
+          if ((nd < 2 ? hEdge : vEdge)[Math.min(v, m)] >= 0) continue;
           let step = 1 + near[m] * 0.6 + sore[m];
           if (lane) step += lane[m] * pull;
           if (nd !== dir) step += 2.5;
-          const [along, over] =
-            nd < 2 ? [rows[m], cols[m]] : [cols[m], rows[m]];
+          const along = nd < 2 ? rows[m] : cols[m],
+            over = nd < 2 ? cols[m] : rows[m];
           // Never along or onto another net, and never join our own tree
           // where another net crosses it.
           if (along >= 0 && along !== ni) continue;
           if (over >= 0 && over !== ni) {
-            if (tree.has(m)) continue;
+            if (inTree[m]) continue;
             step += toll;
           }
-          if (tree.has(m)) {
-            const pin = pinNodes.get(m);
-            if (pin && nd !== (dirIndex(pinDir(pin)) ^ 1)) step += 2.5;
+          if (inTree[m]) {
+            const out = way.get(m);
+            if (out !== undefined && nd !== (out ^ 1)) step += 2.5;
           }
-          const sn = m * 4 + nd,
-            g = here + step;
+          const g = here + step;
           if (g < cost[sn]) {
             cost[sn] = g;
             from[sn] = st;
@@ -1289,26 +1673,27 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
             prev = p;
           }
         }
-        tree.add(start);
+        join(start);
         continue;
       }
-      // What it would cost on an empty sheet, in length and bends.
-      for (let st = goal; from[st] >= 0; st = from[st])
-        effort += 1 + ((st ^ from[st]) & 3 ? 2.5 : 0);
       for (let st = goal; from[st] >= 0; st = from[st]) {
+        // What it would cost on an empty sheet, in length and bends.
+        effort += 1 + ((st ^ from[st]) & 3 ? 2.5 : 0);
         const a = st >> 2,
           b = from[st] >> 2,
-          [arr, e] = edge(a, b),
-          layer = Math.abs(a - b) === 1 ? rows : cols;
-        arr[e] = ni;
+          flat = Math.abs(a - b) === 1,
+          layer = flat ? rows : cols;
+        (flat ? hEdge : vEdge)[Math.min(a, b)] = ni;
         for (const v of [a, b]) {
           layer[v] = ni;
-          tree.add(v);
+          join(v);
+          used[ni].push(v);
         }
         link(a, b);
       }
-      tree.add(start);
+      join(start);
     }
+    for (const v of tree) inTree[v] = 0;
     efforts[ni] = effort;
   };
   const crossings = () => {
@@ -1326,8 +1711,10 @@ function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
   for (const ni of order) connect(ni, 3);
   let knots = crossings(),
     best = judge(knots);
-  const reworked = best.crossings > 0;
-  for (let k = 0; best.crossings && k < retries; k++) {
+  // Some circuits can't be drawn without a crossing, so one is all to hope for.
+  const reworked = best.crossings > 0,
+    least = reworked && retries ? fewest(c) : 0;
+  for (let k = 0; best.crossings > least && k < retries; k++) {
     // Alternate rounds that keep to the straight lines and rounds that don't.
     const pull = k % 24 < 12 ? 0.5 : 0;
     if (k % 12 === 0) {

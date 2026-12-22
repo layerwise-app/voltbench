@@ -7,7 +7,7 @@ import {
   nor,
   parse
 } from '../src/bench/circuits.ts';
-import { planar } from '../src/bench/planar.ts';
+import { embed, planar } from '../src/bench/planar.ts';
 import {
   around,
   nets,
@@ -154,6 +154,52 @@ test('a crossing nobody can avoid is drawn, not hidden under a symbol', () => {
       assert(!over, q.parts[i].id + ' covers ' + q.parts[i + j + 1].id);
     })
   );
+});
+
+// A cube: eight nets, each joining three parts, and twelve parts.
+const cube = () => {
+  const nodes = Array.from({ length: 8 }, () => []),
+    parts = [];
+  for (let a = 0; a < 8; a++)
+    for (const bit of [1, 2, 4]) {
+      if (a & bit) continue;
+      const id = 'R' + (parts.length + 1);
+      parts.push(id + ':resistor:100');
+      nodes[a].push(id + '.0');
+      nodes[a | bit].push(id + '.1');
+    }
+  return c('Cube', parts.join(' '), nodes.map(String).join(' '));
+};
+
+test('a plane drawing of a circuit has no lines that cross', () => {
+  const q = cube(),
+    list = nets(q),
+    { parts, nets: middles } = embed(q, list, around),
+    lines = list.flatMap((net, g) =>
+      net.pins.map((t) => {
+        const i = q.parts.findIndex((p) => p.id === t.split('.')[0]);
+        return { g, i, a: middles[g], b: parts[i] };
+      })
+    ),
+    side = (a, b, p) =>
+      (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+  assert.equal(lines.length, 24);
+  for (const s of lines)
+    for (const t of lines) {
+      if (s.g === t.g || s.i === t.i) continue;
+      assert(
+        side(s.a, s.b, t.a) * side(s.a, s.b, t.b) > 0 ||
+          side(t.a, t.b, s.a) * side(t.a, t.b, s.b) > 0,
+        [s.g, s.i, t.g, t.i].join()
+      );
+    }
+});
+
+test('a dense planar circuit tidies clean, and the same way each time', () => {
+  const places = (q) => q.parts.map((p) => [p.sx, p.sz, p.sr, p.sf]),
+    q = tidy(cube());
+  assert.deepEqual(crossings(sheet(q)), []);
+  assert.deepEqual(places(tidy(cube())), places(q));
 });
 
 test('the planarity check knows the classic graphs', () => {

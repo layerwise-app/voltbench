@@ -8,6 +8,7 @@ import {
   Box,
   CircuitBoard,
   LayoutGrid,
+  LoaderCircle,
   Settings2,
   Share2,
   Search,
@@ -63,7 +64,7 @@ import type { Frame } from './engine';
 import { Scene, type View } from './Scene';
 import type { Options } from './render';
 import { ribbons } from './route';
-import { placeOf, settle, tidy } from './schematic';
+import { placeOf, settle } from './schematic';
 import { grab, lifted, reconnect } from './wiring';
 export const welcomed = 'voltbench-welcomed';
 export function Header({ action }: { action?: (s: string) => void }) {
@@ -140,7 +141,9 @@ export function Bench({
     [tray, show] = useState(false),
     [f, frame] = useState<Frame>(),
     [iec, standard] = useState(false),
-    [arrows, direction] = useState(false);
+    [arrows, direction] = useState(false),
+    // The circuit being tidied. The work is dropped once the bench moves on.
+    [untidy, tidy] = useState<Circuit | null>(null);
   const origin = useRef(start);
   const api = useRef<View | null>(null),
     worker = useRef<Worker | null>(null),
@@ -519,6 +522,24 @@ export function Bench({
     next([]);
     set(a);
   }
+  const tidying = untidy === c;
+  useEffect(() => {
+    if (!tidying) return;
+    const w = new Worker(new URL('./tidy.worker.ts', import.meta.url), {
+      type: 'module'
+    });
+    w.onmessage = (e: MessageEvent<Partial<Item>[]>) =>
+      edit({ ...c, parts: c.parts.map((p, i) => ({ ...p, ...e.data[i] })) });
+    w.onerror = () => {
+      tidy(null);
+      notify('Tidy did not work. Try again.');
+    };
+    w.postMessage(c);
+    return () => {
+      w.terminate();
+      tidy(null);
+    };
+  }, [tidying, c]);
   function update(p: Item, a: Partial<Item>) {
     edit({ ...c, parts: c.parts.map((q) => (q === p ? { ...p, ...a } : q)) });
   }
@@ -970,9 +991,14 @@ export function Bench({
               {flat && (
                 <button
                   title="Snap symbols to the grid and straighten wires"
-                  onClick={() => edit(tidy(c))}
+                  aria-busy={tidying}
+                  onClick={() => tidy(c)}
                 >
-                  <LayoutGrid />
+                  {tidying ? (
+                    <LoaderCircle className="animate-spin motion-reduce:animate-none" />
+                  ) : (
+                    <LayoutGrid />
+                  )}
                   Tidy
                 </button>
               )}

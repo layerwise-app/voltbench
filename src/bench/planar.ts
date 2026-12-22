@@ -34,14 +34,14 @@ function blocks(adj: Graph) {
 }
 // Demoucron, Malgrange and Pertuiset: grow a plane drawing face by face. Each
 // piece still missing must fit in a face that holds all its attachments.
-function planarBlock(edges: [number, number][]) {
+// Returns the faces, or nothing if there is no plane drawing.
+function facesOf(edges: [number, number][], hubs?: Set<number>) {
   const adj = new Map<number, number[]>();
   for (const [a, b] of edges) {
     adj.set(a, [...(adj.get(a) || []), b]);
     adj.set(b, [...(adj.get(b) || []), a]);
   }
-  if (edges.length > 3 * adj.size - 6 && adj.size > 2) return false;
-  if (edges.length < 9) return true;
+  if (edges.length > 3 * adj.size - 6 && adj.size > 2) return;
   const key = (a: number, b: number) => Math.min(a, b) + ':' + Math.max(a, b),
     placed = new Set<string>(),
     inside = new Set<number>();
@@ -77,6 +77,8 @@ function planarBlock(edges: [number, number][]) {
       (v) => v === b,
       (u, w) => key(u, w) !== key(a, b)
     );
+  // A lone wire has nothing around it.
+  if (!ring.length) return [[a, b]];
   add([...ring, a]);
   const faces = [ring, ring.slice()];
   while (placed.size < edges.length) {
@@ -108,11 +110,12 @@ function planarBlock(edges: [number, number][]) {
       const fits = faces.flatMap((f, i) =>
         [...q.ends].every((v) => f.includes(v)) ? [i] : []
       );
-      if (!fits.length) return false;
+      if (!fits.length) return;
       if (fits.length < fewest) {
         fewest = fits.length;
         pick = q;
-        home = fits[0];
+        // Keep out of the wheels that stand for symbols.
+        home = fits.find((i) => !faces[i].some((v) => hubs?.has(v))) ?? fits[0];
       }
     }
     const { from, via, ends } = pick,
@@ -134,12 +137,12 @@ function planarBlock(edges: [number, number][]) {
     faces[home] = [...turned.slice(0, j + 1), ...mid.slice().reverse()];
     faces.push([turned[0], ...mid, ...turned.slice(j)]);
   }
-  return true;
+  return faces;
 }
 // Nets and parts become vertices. A part's terminals keep their order around
 // its body, or the reverse when it is mirrored: a wheel holds that order for
 // four or more terminals, and any three are in order either way.
-export function planar(
+function graph(
   c: Circuit,
   nets: { pins: string[] }[],
   around: (k: string) => number[]
@@ -151,15 +154,17 @@ export function planar(
       adj[b].push(a);
     },
     vertex = () => adj.push([]) - 1;
-  const netOf = new Map<string, number>();
+  const netOf = new Map<string, number>(),
+    wheels = new Set<number>();
   nets.forEach((net, i) => net.pins.forEach((t) => netOf.set(t, i)));
-  for (const p of c.parts) {
+  const hubs = c.parts.map((p) => {
     const order = around(p.k).filter((j) => netOf.has(p.id + '.' + j)),
       hub = vertex();
     if (order.length < 4) {
       for (const j of order) join(hub, netOf.get(p.id + '.' + j)!);
-      continue;
+      return hub;
     }
+    wheels.add(hub);
     const rim = order.map((j) => {
       const v = vertex();
       join(v, hub);
@@ -167,6 +172,109 @@ export function planar(
       return v;
     });
     rim.forEach((v, i) => join(v, rim[(i + 1) % rim.length]));
+    return hub;
+  });
+  return { adj, join, hubs, wheels, netOf };
+}
+type Around = (k: string) => number[];
+export function planar(c: Circuit, nets: { pins: string[] }[], around: Around) {
+  return blocks(graph(c, nets, around).adj).every((b) => facesOf(b));
+}
+// A plane drawing with straight lines: a point for every part and every net, in
+// a circle of radius 1. Nothing if the circuit has none.
+export function embed(c: Circuit, nets: { pins: string[] }[], around: Around) {
+  const { adj, join, hubs, wheels } = graph(c, nets, around);
+  if (adj.length < 3) return;
+  // Tie loose pieces together, then add lines around every vertex that alone
+  // holds two pieces together. Neither can cause a crossing.
+  const seen = new Set<number>();
+  let last = -1;
+  adj.forEach((_, v) => {
+    if (seen.has(v)) return;
+    const piece = new Set([v]);
+    for (const u of piece) for (const w of adj[u]) piece.add(w);
+    for (const u of piece) seen.add(u);
+    if (last >= 0) join(last, v);
+    last = v;
+  });
+  let edges: [number, number][] = [];
+  for (;;) {
+    const list = blocks(adj);
+    edges = list[0];
+    if (list.length === 1) break;
+    const home = new Map<number, number>();
+    let tied = false;
+    const beside = (v: number, b: number) => {
+      const ends = list[b].flatMap(([x, y]) =>
+        x === v ? [y] : y === v ? [x] : []
+      );
+      return ends.find((u) => !wheels.has(u)) ?? ends[0];
+    };
+    list.forEach((block, b) => {
+      for (const v of new Set(block.flat())) {
+        const other = home.get(v);
+        if (other === undefined) home.set(v, b);
+        else if (!tied) {
+          join(beside(v, other), beside(v, b));
+          tied = true;
+        }
+      }
+    });
   }
-  return blocks(adj).every(planarBlock);
+  const faces = facesOf(edges, wheels);
+  if (!faces) return;
+  // The longest face goes around the outside.
+  const rank = (f: number[]) =>
+      f.length - (f.some((v) => wheels.has(v)) ? 1e3 : 0),
+    outer = faces.reduce((a, b) => (rank(b) > rank(a) ? b : a)),
+    N = adj.length + faces.length,
+    x = new Float64Array(N),
+    z = new Float64Array(N),
+    held = new Set(outer);
+  outer.forEach((v, i) => {
+    x[v] = Math.cos((2 * Math.PI * i) / outer.length);
+    z[v] = Math.sin((2 * Math.PI * i) / outer.length);
+  });
+  const near: number[][] = Array.from({ length: N }, () => []);
+  for (const [a, b] of edges) {
+    near[a].push(b);
+    near[b].push(a);
+  }
+  // A point in the middle of every other face keeps the face open.
+  faces.forEach((f, i) => {
+    if (f === outer || f.length < 4) return;
+    for (const v of f) {
+      near[adj.length + i].push(v);
+      near[v].push(adj.length + i);
+    }
+  });
+  // Every point sits at the weighted middle of its neighbors, which never
+  // crosses lines whatever the weights. Long lines pull harder each round, so
+  // the points spread evenly.
+  const pull = near.map((a) => a.map(() => 1));
+  for (let round = 0; round < 24; round++) {
+    for (let sweep = 0; sweep < 24; sweep++)
+      for (let v = 0; v < N; v++) {
+        if (held.has(v) || !near[v].length) continue;
+        let sx = 0,
+          sz = 0,
+          s = 0;
+        near[v].forEach((u, i) => {
+          sx += x[u] * pull[v][i];
+          sz += z[u] * pull[v][i];
+          s += pull[v][i];
+        });
+        x[v] = sx / s;
+        z[v] = sz / s;
+      }
+    near.forEach((a, v) =>
+      a.forEach((u, i) => {
+        pull[v][i] *= Math.sqrt(Math.hypot(x[u] - x[v], z[u] - z[v]) + 1e-3);
+      })
+    );
+  }
+  return {
+    parts: hubs.map((v) => [x[v], z[v]]),
+    nets: nets.map((_, v) => [x[v], z[v]])
+  };
 }
