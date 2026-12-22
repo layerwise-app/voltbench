@@ -310,6 +310,7 @@ export type Item = {
   sx?: number;
   sz?: number;
   sr?: number;
+  sf?: boolean;
 };
 // Wires that share g are drawn as one flat ribbon cable.
 export type Wire = { a: string; b: string; c: number; g?: number };

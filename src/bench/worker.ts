@@ -2,6 +2,7 @@ import { Engine } from './engine.ts';
 import { config } from './config.ts';
 let e: Engine,
   running = false,
+  lifted = false,
   then = 0,
   watch: number[] = [],
   // Scope channels ('R.v', 'V.i'), their sample spacing in simulated seconds
@@ -102,6 +103,7 @@ function send(seconds: number) {
     seconds,
     pins.length || scope.length ? sample : undefined
   );
+  if (lifted) f.lifted = true;
   if (pins.length) f.edges = traces;
   if (scope.length) {
     f.scope = points;
@@ -124,6 +126,7 @@ self.onmessage = ({ data: d }) => {
   if (d.c) {
     if (!e || d.reset) e = new Engine(d.c);
     else e.load(d.c);
+    lifted = !!d.lifted;
   }
   running = d.run;
   then = performance.now();

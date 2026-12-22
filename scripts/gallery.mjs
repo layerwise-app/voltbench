@@ -40,7 +40,9 @@ async function render(url) {
 const empty = await render(
   '/bench#' + encodeURIComponent('{"title":"","parts":[],"wires":[]}')
 );
+// Name cards to redraw only those: node scripts/gallery.mjs series-bulbs
 for (const [i, e] of examples.entries()) {
+  if (process.argv[2] && !process.argv.includes(slug(e.title))) continue;
   const { data, info } = await render('/bench?example=' + i),
     { width: w, height: h, channels: n } = info;
   let x0 = w,

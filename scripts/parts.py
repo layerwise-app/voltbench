@@ -132,16 +132,36 @@ def build(s):
   for a in [-1,1]:
    box('graphite',0,2.68*a,.69,w,.29,1.02,.09)
    box('graphite',a*(w/2-.08),0,.42,.16,5.7,.6)
-  for x in ([0] if k=='aa' else [-.789,.789]):
+  # Side by side in series, the cells face opposite ways. e is +1 when a
+  # cell's + end is at the pack's + terminal.
+  for x,e in ([(0,1)] if k=='aa' else [(-.789,1),(.789,-1)]):
    disk('chrome',x,0,1,.715,5.09,2)
-   disk('sleeve',x,.5,1,.724,3.97,2)
-   disk('copper',x,-1.99,1,.725,1.02,2)
-   disk('gold',x,-1.42,1,.73,.065,2)
-   disk('chrome',x,-2.54,1,.27,.15,2)
-   label('VOLT',x,.12,1.729,.53,'ivory',pi2)
-   label(('AA   1.5V' if k=='aa' else 'AA   1.2V'),x,1.45,1.73,.217,'ivory',pi2)
-   label('+',x,-1.97,1.736,.59,'black')
-   label('–',x,2.14,1.735,.48)
+   disk('sleeve',x,.5*e,1,.724,3.97,2)
+   disk('copper',x,-1.99*e,1,.725,1.02,2)
+   disk('gold',x,-1.42*e,1,.73,.065,2)
+   disk('chrome',x,-2.54*e,1,.27,.15,2)
+   label('VOLT',x,.12*e,1.729,.53,'ivory',pi2*e)
+   label(('AA   1.5V' if k=='aa' else 'AA   1.2V'),x,1.45*e,1.73,.217,'ivory',pi2*e)
+   # The X-ray hides the sleeve and shows its own marks.
+   label('+',x,-1.97*e,1.736,.59,'black' if k=='aa' else 'sleeve')
+   label('–',x,2.14*e,1.735,.48)
+  if k=='pack':
+   # Nickel contacts stand between the cell ends and the end walls and fold
+   # over the walls. The one at the far end links the cells in series.
+   def clip(x,y,w):
+    s=1 if y>0 else -1
+    box('silver',x,y,.92,w,.05,1.14,.01);box('silver',x,y+s*.13,1.23,w,.3,.05,.015)
+   clip(0,2.6,2.3)
+   for x in [-.789,.789]:clip(x,-2.6,.8)
+   # + comes straight down the near wall to its post. − returns along the
+   # side rail to the post at the far end.
+   box('silver',-.789,-2.84,.84,.3,.05,.8,.01)
+   box('silver',-.4,-2.84,.5,1.08,.05,.13,.01)
+   box('silver',1.33,-2.74,1.23,.5,.13,.05,.015)
+   box('silver',1.64,-2.74,.99,.13,.13,.53,.015)
+   box('silver',1.64,0,.745,.13,5.6,.05,.015)
+   box('silver',1.64,2.85,.61,.13,.05,.32,.01)
+   box('silver',.84,2.9,.47,1.73,.13,.05,.015)
  elif m=='bulb':
   box('cream',0,0,.265,4.15,3.12,.53,.24)
   box('ivory',0,0,.498,4.02,3,.13,.064)

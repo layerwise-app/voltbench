@@ -2,7 +2,7 @@ import { item, initial, keys, catalog, ports, type Circuit } from './config.ts';
 // parts: 'ID:key[:value|on]', nets: comma-joined terminals separated by spaces.
 // 'A>B' joins the matching terminal groups of A and B with one ribbon cable.
 // place: 'ID:x,z[,degrees]' for each part, in scene units; sheet: the same
-// for the schematic.
+// for the schematic, where a fourth number, 1, mirrors the symbol.
 export function circuit(
   title: string,
   parts: string,
@@ -52,7 +52,13 @@ export function circuit(
   };
   for (const p of c.parts) {
     const at = drawn.get(p.id);
-    if (at) Object.assign(p, { sx: at[0], sz: at[1], sr: at[2] || 0 });
+    if (at)
+      Object.assign(p, {
+        sx: at[0],
+        sz: at[1],
+        sr: at[2] || 0,
+        ...(at[3] ? { sf: true } : {})
+      });
   }
   let g = 0;
   nets
@@ -281,7 +287,7 @@ export const stages = {
     'A:input B:input I:input X:xor C:and S:xor D:and O:or L:red R:resistor:330 V:supply H:resistor:330 J:green',
     'A.0,X.0,C.0 B.0,X.1,C.1 X.2,S.0,D.0 I.0,S.1,D.1 C.2,O.0 D.2,O.1 S.2,R.0 R.1,L.0 L.1,V.1,J.1 O.2,H.0 H.1,J.0',
     'A:-16,-6.2 B:-16,-2.2 I:-16,4.4 X:-8.9,-4.4 C:-8.9,0.4 S:-1.6,-3.6 D:-1.6,1.6 O:5.4,2.4 R:3,-3.45 L:6.8,-3.45 V:13.5,-2.5 H:9.9,2.55 J:13.7,2.55',
-    'A:-12,-5 B:-16.5,0 I:-13,5.5 X:-7.5,-0.5 C:-7.5,4 S:-1.5,0 D:-1.5,4 O:4,4.5 L:7,0,270 R:2.5,-2,90 V:10.5,0,270 H:10,4.5 J:14.5,4.5'
+    'A:-16,-1 B:-24,-1 I:-0.5,1 X:-10.5,-4,0,1 C:-10.5,8 S:4,-7.5 D:4,5.5,0,1 O:10.5,8,0,1 L:15.5,-1 R:10.5,-1 V:23.5,-1,180 H:15.5,8 J:20,8'
   ),
   decimal: c(
     '555 decade',
@@ -341,9 +347,8 @@ export function parse(text: string): Circuit {
     )
       return true;
     if (
-      ['on', 'debounce'].some(
-        (k) =>
-          Object.hasOwn(p, k) && typeof p[k as 'on' | 'debounce'] !== 'boolean'
+      (['on', 'debounce', 'sf'] as const).some(
+        (k) => Object.hasOwn(p, k) && typeof p[k] !== 'boolean'
       )
     )
       return true;

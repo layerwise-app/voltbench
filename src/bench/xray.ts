@@ -1161,7 +1161,14 @@ function cell(k: string): Cutaway {
   const textures: T.Texture[] = [],
     group = new T.Group(),
     nimh = k === 'pack',
-    xs = nimh ? [-0.789, 0.789] : [0];
+    // Center of each cell, and +1 when its + end is at the pack's + terminal.
+    // Side by side in series, the two face opposite ways.
+    cells = nimh
+      ? [
+          [-0.789, 1],
+          [0.789, -1]
+        ]
+      : [[0, 1]];
   const { el, c } = canvas(292, 1024),
     t = tex(el);
   textures.push(t);
@@ -1235,7 +1242,7 @@ function cell(k: string): Cutaway {
   });
   const ions: ReturnType<typeof stream>[] = [],
     electrons: ReturnType<typeof stream>[] = [];
-  for (const x of xs) {
+  for (const [x, e] of cells) {
     // Lower half of the steel can, open along the axis.
     const shell = new T.Mesh(
       new T.CylinderGeometry(0.715, 0.715, 5.06, 40, 1, true, -pi / 2, pi),
@@ -1248,7 +1255,7 @@ function cell(k: string): Cutaway {
       new T.PlaneGeometry(1.43, 5.02),
       new T.MeshBasicMaterial({ map: t, side: T.DoubleSide })
     );
-    section.rotation.x = -pi / 2;
+    section.rotation.set(-pi / 2, 0, e < 0 ? pi : 0);
     section.position.set(x, 1.0, 0);
     group.add(section);
     const nub = new T.Mesh(
@@ -1256,18 +1263,12 @@ function cell(k: string): Cutaway {
       std('#e6ecf0', 0.9, 0.2)
     );
     nub.rotation.x = pi / 2;
-    nub.position.set(x, 1, 2.6);
+    nub.position.set(x, 1, 2.6 * e);
     group.add(nub);
-    // Electrons leave through the − end; ions cross the separator.
-    electrons.push(
-      stream(
-        group,
-        [new V(x, 1.05, 1.6), new V(x, 1.05, -2.5)],
-        0.42,
-        0.05,
-        C.overlays.current
-      )
-    );
+    if (nimh)
+      for (const s of [1, -1])
+        label(group, textures, s > 0 ? '+' : '−', [x, 1.3, 2.05 * e * s], 0.4);
+    // Ions cross the separator.
     for (const z of [-1.4, -0.3, 0.8])
       for (const s of [-1, 1])
         ions.push(
@@ -1280,7 +1281,38 @@ function cell(k: string): Cutaway {
           )
         );
   }
-  const x = xs.at(-1)!,
+  // Electrons leave through the − end. In the pack they pass both cells in
+  // turn: in at +, over the link at the far end, and back along the side rail,
+  // which meets the − terminal behind the end wall.
+  const route = nimh
+    ? [
+        [-0.789, 0.6, 2.84],
+        [-0.789, 1.25, 2.7],
+        [-0.789, 1.05, 2.4],
+        [-0.789, 1.05, -2.4],
+        [-0.789, 1.25, -2.7],
+        [0.789, 1.25, -2.7],
+        [0.789, 1.05, -2.4],
+        [0.789, 1.05, 2.4],
+        [0.789, 1.25, 2.74],
+        [1.64, 1.25, 2.74],
+        [1.64, 0.8, 2.6],
+        [1.64, 0.8, -2.6]
+      ]
+    : [
+        [0, 1.05, 1.6],
+        [0, 1.05, -2.5]
+      ];
+  electrons.push(
+    stream(
+      group,
+      route.map((q) => new V(...q)),
+      0.42,
+      0.05,
+      C.overlays.current
+    )
+  );
+  const x = cells.at(-1)![0],
     side = x + 1.7;
   const notes = nimh
     ? [

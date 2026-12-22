@@ -27,10 +27,11 @@ import {
 import { clamp, type Frame } from './engine';
 import { spinRatio, spinStep } from './spin';
 import { silkscreen, keyCap, drawReadout, dmmModes } from './panels';
-import { route, ribbonPitch } from './route';
+import { inPart, route, ribbonPitch } from './route';
 import { cutaway, cutaways, framing } from './xray';
-import { extent, pinAt, sheet } from './schematic';
-import { animate } from './sketch';
+import { extent, pinAt, sheet, stretch, without, type P } from './schematic';
+import { animate, drawHeld } from './sketch';
+import { follow, type Lift } from './wiring';
 // Approximate Planckian locus in sRGB, from red heat to a warm filament.
 const bb = [
   '#550700',
@@ -50,6 +51,9 @@ const V = T.Vector3,
   pi = Math.PI;
 const loader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 const cache = new Map<string, Promise<T.Group>>();
+// Models that have arrived. A rebuild attaches these at once: waiting on the
+// promise, even a settled one, would draw a frame without them.
+const models = new Map<string, T.Group>();
 const silk = new Map<string, T.CanvasTexture | null>();
 const levers = new Map<string, number>();
 function texture(el: HTMLCanvasElement) {
@@ -219,11 +223,14 @@ function fanBlur() {
           ring = clamp((r - 0.3) / 0.15) * clamp((1.72 - r) / 0.12);
         let a = 0.1;
         for (let i = 0; i < 5; i++) {
-          const d = (((i * tau) / 5 - edge - phi) % tau + tau) % tau;
+          const d = ((((i * tau) / 5 - edge - phi) % tau) + tau) % tau;
           if (d < trail) a += 0.5 * (1 - d / trail) ** 2;
         }
         const k = (py * 256 + px) * 4;
-        img.data.set([255, 255, 255, Math.round(255 * ring * Math.min(1, a))], k);
+        img.data.set(
+          [255, 255, 255, Math.round(255 * ring * Math.min(1, a))],
+          k
+        );
       }
     c.putImageData(img, 0, 0);
   });
@@ -462,6 +469,7 @@ export type Options = {
   run: boolean;
   arrows: boolean;
   solo?: boolean;
+  lift?: Lift;
 };
 export async function start(
   el: HTMLCanvasElement,
@@ -678,6 +686,143 @@ export async function start(
       return ['input', 'button'].includes(p.k) && p.on ? 1 : 0;
     return s.out[j] ? 1 : 0;
   }
+  // Leads as drawn: evenly spaced points from wire end a to b, how to redraw
+  // one along other points, and the meter pen it ends in.
+  type Pen = {
+    tip: T.Vector3;
+    dir: T.Vector3;
+    pose: (tip: T.Vector3, dir: T.Vector3) => void;
+  };
+  type Lead = {
+    home: T.Vector3[];
+    now: T.Vector3[];
+    // `seen` are the same points on screen, before any were raised.
+    shape: (
+      points: T.Vector3[],
+      loose: 'a' | 'b' | '',
+      seen?: T.Vector3[]
+    ) => void;
+    pen?: Pen & { at: T.Vector3; aim: T.Vector3 };
+  };
+  let leads: Lead[] = [];
+  // The wire end in hand: the pointer on the canvas, how far the end still
+  // is from it and how far it has been raised off the mat.
+  let held:
+    (Lift & { u: number; v: number; off?: T.Vector3; up: number }) | undefined;
+  // A lead let go of, easing from where it was to where it is drawn now.
+  let resting:
+    (Lift & { from: T.Vector3[]; pen?: T.Vector3[]; t: number }) | undefined;
+  function ground(u: number, v: number, y: number) {
+    ray.setFromCamera(new T.Vector2((u / w) * 2 - 1, 1 - (v / h) * 2), camera);
+    return ray.ray.intersectPlane(new T.Plane(up, -y), new V())!;
+  }
+  // How far each point has to come toward the camera to pass in front of the
+  // parts instead of through them, eased along the wire.
+  function clearance(points: T.Vector3[]) {
+    const near = points.map((p) => {
+      let d = 0;
+      for (let s = 0; s < 40; s++) {
+        const q = s * 0.3,
+          y = p.y + toCam.y * q;
+        if (y > 5) break;
+        if (
+          c.parts.some((o) =>
+            inPart(o, p.x + toCam.x * q, y, p.z + toCam.z * q)
+          )
+        )
+          d = q + 0.45;
+      }
+      return d;
+    });
+    for (let k = 1; k < near.length; k++)
+      near[k] = Math.max(near[k], near[k - 1] - 0.45);
+    for (let k = near.length - 2; k >= 0; k--)
+      near[k] = Math.max(near[k], near[k + 1] - 0.45);
+    for (let pass = 0; pass < 4; pass++)
+      for (let k = 1; k < near.length - 1; k++)
+        near[k] = (near[k - 1] + near[k] * 2 + near[k + 1]) / 4;
+    return near;
+  }
+  function carry(dt: number) {
+    if (flat) {
+      resting = undefined;
+      return;
+    }
+    if (held) {
+      const lead = leads[held.i];
+      if (!lead) return;
+      const { home, pen } = lead,
+        start = pen ? pen.tip : home[held.end === 'a' ? 0 : home.length - 1],
+        spot = ground(held.u, held.v, start.y);
+      // The end starts from its terminal and is under the pointer at once.
+      held.off ??= start.clone().sub(spot);
+      held.off.multiplyScalar(reduced ? 0 : Math.exp(-30 * dt));
+      held.up = reduced
+        ? 1
+        : held.up + (1 - held.up) * (1 - Math.exp(-14 * dt));
+      // Raised toward the camera, which is the same place on screen but in
+      // front of the parts it passes.
+      camera.getWorldDirection(toCam).negate();
+      const by = spot.add(held.off).sub(start),
+        raise = toCam
+          .clone()
+          .multiplyScalar(held.up * Math.min(14, 3.4 / toCam.y));
+      const still = new V(),
+        end = held.end,
+        up = held.up,
+        n = home.length - 1,
+        toV = (p: { x: number; y: number; z: number }) => new V(p.x, p.y, p.z),
+        seen = follow(home, end, by, still).map(toV),
+        front = clearance(seen);
+      lead.shape(
+        follow(home, end, by, raise).map((p, k) => {
+          // Not at the terminal that still holds the other end.
+          const s = end === 'b' ? k / n : 1 - k / n,
+            more =
+              front[k] * Math.min(1, s * 10) * up - toV(p).distanceTo(seen[k]);
+          return toV(p).addScaledVector(toCam, Math.max(0, more));
+        }),
+        end,
+        seen
+      );
+      pen?.pose(start.clone().add(by).add(raise), pen.dir);
+    } else if (resting) {
+      const lead = leads[resting.i];
+      if (!lead) {
+        resting = undefined;
+        return;
+      }
+      resting.t = reduced ? 1 : Math.min(1, resting.t + dt / 0.16);
+      const k = 1 - (1 - resting.t) ** 3,
+        { from, pen, end } = resting,
+        done = resting.t === 1;
+      const seen = lead.home.map((p, j) => from[j].clone().lerp(p, k));
+      camera.getWorldDirection(toCam).negate();
+      const front = clearance(seen),
+        fade = Math.min(1, (1 - k) * 4);
+      lead.shape(
+        seen.map((p, j) => p.clone().addScaledVector(toCam, front[j] * fade)),
+        done ? '' : end,
+        seen
+      );
+      if (lead.pen && pen)
+        lead.pen.pose(
+          pen[0].clone().lerp(lead.pen.tip, k),
+          pen[1].clone().lerp(lead.pen.dir, k).normalize()
+        );
+      if (done) resting = undefined;
+    }
+  }
+  // Redraws a tube in place: same vertices, new positions.
+  function reshape(mesh: T.Mesh, tube: T.TubeGeometry) {
+    for (const name of ['position', 'normal']) {
+      const to = mesh.geometry.getAttribute(name) as T.BufferAttribute;
+      to.array.set(tube.getAttribute(name).array);
+      to.needsUpdate = true;
+    }
+    mesh.geometry.boundingSphere = null;
+    tube.dispose();
+  }
   let samples: T.Vector3[][] = [],
     reach = [0, 0];
   function rebuild(o: Options) {
@@ -689,8 +834,10 @@ export async function start(
     if (flat !== o.flat) {
       x = z = 0;
       zoom = 1;
+      resting = undefined;
     }
     flat = o.flat;
+    leads = [];
     floor.visible = !thumb;
     const { terminals, curves, probes, routes } = paths(c, flat);
     samples = curves.map((v) => v.getSpacedPoints(60));
@@ -719,9 +866,20 @@ export async function start(
           'transform',
           `matrix(${ax - ox} ${ay - oy} ${bx - ox} ${by - oy} ${ox} ${oy})`
         );
-        animate(g, drawing, o, dt, (key) =>
-          o.f ? tint(o.f, key, o.over, '') : ''
-        );
+        const shade = (key: string) => (o.f ? tint(o.f, key, o.over, '') : '');
+        animate(g, o.lift ? without(drawing, o.lift.i) : drawing, o, dt, shade);
+        // The lifted wire keeps its path up to the last corner.
+        const wire = o.lift && c.wires[o.lift.i];
+        if (o.lift && wire && held) {
+          const path = drawing.wirePaths[o.lift.i].slice(),
+            to = ground(held.u, held.v, 0);
+          if (o.lift.end === 'a') path.reverse();
+          drawHeld(
+            g,
+            stretch(path, [to.x, to.z] as P),
+            shade(o.lift.end === 'a' ? wire.b : wire.a)
+          );
+        } else drawHeld(g);
       });
       drawing.wirePaths.forEach((path, i) => {
         if (!path) return;
@@ -756,7 +914,8 @@ export async function start(
       phases: number[] = [];
     const gpu = el.dataset.backend === 'WebGPUBackend' && !thumb;
     // Markers parked far below the mat while their path is hidden.
-    let park = -1;
+    let park = -1,
+      table: T.StorageBufferAttribute | undefined;
     const dots = (
       path: T.CatmullRomCurve3,
       current: (f: Frame) => number,
@@ -837,6 +996,15 @@ export async function start(
         }
         balls.instanceMatrix.needsUpdate = true;
       });
+      // Moves the markers onto another path.
+      return (path: T.CatmullRomCurve3) => {
+        length = path.getLength();
+        path.getSpacedPoints(200).forEach((v, k) => {
+          line[k].copy(v);
+          table?.array.set([v.x, v.y, v.z], (start + k) * 4);
+        });
+        if (table) table.needsUpdate = true;
+      };
     };
     const tint = (f: Frame, key: string, over: string[], base: string) => {
       if (over.includes('Logic'))
@@ -867,24 +1035,37 @@ export async function start(
         col = uniform(new T.Color(base)),
         mat = new T.MeshStandardNodeMaterial({ roughness: 0.41 });
       mat.colorNode = col;
-      let mesh = new T.Mesh(
-        new T.TubeGeometry(
-          path,
-          80,
-          flat ? 0.046 : probe ? 0.065 : ribbon ? ribbonPitch * 0.5 : 0.119,
-          12,
-          false
-        ),
-        mat
-      );
+      const radius = probe ? 0.065 : ribbon ? ribbonPitch * 0.5 : 0.119,
+        tube = (path: T.CatmullRomCurve3) =>
+          new T.TubeGeometry(path, 80, radius, 12, false),
+        // Contact shadow under the stretch that lies on the mat.
+        under = (path: T.CatmullRomCurve3, loose: 'a' | 'b' | '' = '') => {
+          const pts = path
+            .getSpacedPoints(64)
+            .map((a) => new V(a.x + 0.055, 0.025, a.z - 0.045));
+          const on =
+            loose === 'b'
+              ? pts.slice(0, 44)
+              : loose === 'a'
+                ? pts.slice(21)
+                : pts;
+          return new T.TubeGeometry(
+            new T.CatmullRomCurve3(on),
+            64,
+            0.157,
+            6,
+            false
+          );
+        };
+      let mesh = new T.Mesh(tube(path), mat),
+        shade: T.Mesh | undefined,
+        cap: T.Mesh | undefined,
+        mid = path.getPointAt(0.5);
       group.add(mesh);
       mesh.castShadow = true;
       if (!flat && !probe && !ribbon) {
-        let pts = path
-          .getSpacedPoints(64)
-          .map((a) => new V(a.x + 0.055, 0.025, a.z - 0.045));
         const m = new T.Mesh(
-          new T.TubeGeometry(new T.CatmullRomCurve3(pts), 64, 0.157, 6, false),
+          under(path),
           new T.MeshBasicMaterial({
             color: 0x001611,
             opacity: 0.48,
@@ -893,11 +1074,39 @@ export async function start(
         );
         m.scale.y = 0.1;
         group.add(m);
+        shade = m;
       }
-      dots(path, (f) => f.amps[i]);
+      const run = dots(path, (f) => f.amps[i]),
+        home = path.getSpacedPoints(80),
+        lead: Lead = {
+          home,
+          now: home,
+          shape(points, loose, seen = points) {
+            lead.now = seen;
+            const bent = new T.CatmullRomCurve3(points, false, 'centripetal');
+            reshape(mesh, tube(bent));
+            if (shade) reshape(shade, under(bent, loose));
+            run(new T.CatmullRomCurve3(seen, false, 'centripetal'));
+            mid = bent.getPointAt(0.5);
+            samples[i] = bent.getSpacedPoints(60);
+            // The cut end of a loose wire is closed.
+            if (loose && !probe && !cap) {
+              cap = new T.Mesh(new T.SphereGeometry(radius, 16, 12), mat);
+              cap.castShadow = true;
+              group.add(cap);
+            }
+            if (cap) {
+              cap.visible = !!loose;
+              cap.position.copy(points[loose === 'a' ? 0 : points.length - 1]);
+            }
+          }
+        };
+      leads[i] = lead;
       tick.push(({ f, over }) => {
-        if (f) col.value.set(tint(f, wire.a, over, base));
-        place('wire' + i, path.getPointAt(0.5));
+        // A lifted end has let go of its net; the lead is at the other's.
+        const key = held?.i === i && held.end === 'a' ? wire.b : wire.a;
+        if (f) col.value.set(tint(f, key, over, base));
+        place('wire' + i, mid);
       });
     });
     let pending = c.parts.length;
@@ -1074,7 +1283,8 @@ export async function start(
         for (let j = 0; j < 2; j++) {
           const id = p.id + '.' + j,
             { dir, tip, path } = probes.get(id)!;
-          const color = C.leads[j];
+          const color = C.leads[j],
+            bars: [T.Mesh, number][] = [];
           if (!c.wires.some((w) => w.a === id || w.b === id)) {
             let cord = new T.Mesh(
               new T.TubeGeometry(path, 42, 0.062, 8, false),
@@ -1096,7 +1306,29 @@ export async function start(
             bar.quaternion.setFromUnitVectors(up, dir);
             bar.castShadow = true;
             group.add(bar);
+            bars.push([bar, z]);
           }
+          // The pen moves with the lead it belongs to.
+          const k = c.wires.findIndex((w) => w.a === id || w.b === id),
+            wire = c.wires[k];
+          if (
+            wire &&
+            (probes.get(wire.a) || probes.get(wire.b)) === probes.get(id)
+          )
+            leads[k].pen = {
+              tip,
+              dir,
+              at: tip,
+              aim: dir,
+              pose(at, aim) {
+                Object.assign(leads[k].pen!, { at, aim });
+                for (const [bar, z] of bars) {
+                  bar.position.copy(at).addScaledVector(aim, z);
+                  bar.quaternion.setFromUnitVectors(up, aim);
+                }
+                terminals[id] = at.clone().addScaledVector(aim, 1.85);
+              }
+            };
         }
       }
       if (lay) {
@@ -1140,311 +1372,312 @@ export async function start(
       if (!cache.has(p.k))
         cache.set(
           p.k,
-          loader.loadAsync('/models/' + p.k + '.glb').then((g) => g.scene)
+          loader.loadAsync('/models/' + p.k + '.glb').then((g) => {
+            models.set(p.k, g.scene);
+            return g.scene;
+          })
         );
-      cache
-        .get(p.k)!
-        .then((original) => {
-          if (disposed || token !== generation) return;
-          let copy = original.clone();
-          obj.add(copy);
-          const meshes: T.Mesh<T.BufferGeometry, T.Material>[] = [];
-          copy.traverse((o) => {
-            if (o instanceof T.Mesh) meshes.push(o);
-          });
-          // Knobs and the toggle lever turn about their own pivots.
-          const pivots: [T.Object3D, string][] = [];
-          for (const o of meshes) {
-            const name: string = o.material.name,
-              id = name.split('_')[1],
-              n = name.startsWith('knob')
-                ? lay?.knobs.find((q) => q.id === id)
-                : undefined,
-              at = n
-                ? [n.x, 0, n.z]
-                : name === 'lever' && lay?.lever
-                  ? [lay.lever[0], 0.6, lay.lever[1]]
-                  : undefined;
-            if (!at) continue;
-            const key = n ? id : 'lever';
-            let pivot = pivots.find((q) => q[1] === key)?.[0];
-            if (!pivot) {
-              pivot = new T.Group();
-              pivot.position.set(at[0], at[1], at[2]);
-              copy.add(pivot);
-              pivots.push([pivot, key]);
-            }
-            pivot.add(o);
-            o.position.set(
-              o.position.x - at[0],
-              o.position.y - at[1],
-              o.position.z - at[2]
-            );
+      const attach = (original: T.Group) => {
+        if (disposed || token !== generation) return;
+        let copy = original.clone();
+        obj.add(copy);
+        const meshes: T.Mesh<T.BufferGeometry, T.Material>[] = [];
+        copy.traverse((o) => {
+          if (o instanceof T.Mesh) meshes.push(o);
+        });
+        // Knobs and the toggle lever turn about their own pivots.
+        const pivots: [T.Object3D, string][] = [];
+        for (const o of meshes) {
+          const name: string = o.material.name,
+            id = name.split('_')[1],
+            n = name.startsWith('knob')
+              ? lay?.knobs.find((q) => q.id === id)
+              : undefined,
+            at = n
+              ? [n.x, 0, n.z]
+              : name === 'lever' && lay?.lever
+                ? [lay.lever[0], 0.6, lay.lever[1]]
+                : undefined;
+          if (!at) continue;
+          const key = n ? id : 'lever';
+          let pivot = pivots.find((q) => q[1] === key)?.[0];
+          if (!pivot) {
+            pivot = new T.Group();
+            pivot.position.set(at[0], at[1], at[2]);
+            copy.add(pivot);
+            pivots.push([pivot, key]);
           }
-          tick.push((_, dt) => {
-            for (const [pivot, key] of pivots)
-              if (key === 'lever') {
-                const target = p.on ? -0.52 : 0.52,
-                  now = levers.get(p.id) ?? target,
-                  next = reduced
-                    ? target
-                    : T.MathUtils.damp(now, target, 16, dt);
-                levers.set(p.id, next);
-                pivot.rotation.x = next;
-              } else pivot.rotation.y = -knobAngle(p, key);
+          pivot.add(o);
+          o.position.set(
+            o.position.x - at[0],
+            o.position.y - at[1],
+            o.position.z - at[2]
+          );
+        }
+        tick.push((_, dt) => {
+          for (const [pivot, key] of pivots)
+            if (key === 'lever') {
+              const target = p.on ? -0.52 : 0.52,
+                now = levers.get(p.id) ?? target,
+                next = reduced ? target : T.MathUtils.damp(now, target, 16, dt);
+              levers.set(p.id, next);
+              pivot.rotation.x = next;
+            } else pivot.rotation.y = -knobAngle(p, key);
+        });
+        // The fan turns at its shown rate (see spin.ts); blades always
+        // stay drawn and the blur below them follows the same angle.
+        const fan = { angle: 0, rate: 0 };
+        if (p.k === 'motor')
+          tick.push(({ f, run }, dt) => {
+            const omega = f?.readings[p.id]?.omega || 0,
+              moving = run && !reduced && !thumb;
+            fan.angle += moving ? spinStep(p.id, omega, dt) : 0;
+            fan.rate = moving ? omega / spinRatio(p.id, omega) : 0;
           });
-          // The fan turns at its shown rate (see spin.ts); blades always
-          // stay drawn and the blur below them follows the same angle.
-          const fan = { angle: 0, rate: 0 };
-          if (p.k === 'motor')
-            tick.push(({ f, run }, dt) => {
-              const omega = f?.readings[p.id]?.omega || 0,
-                moving = run && !reduced && !thumb;
-              fan.angle += moving ? spinStep(p.id, omega, dt) : 0;
-              fan.rate = moving ? omega / spinRatio(p.id, omega) : 0;
-            });
-          for (const o of meshes) {
-            o.userData.shared = true;
-            const name: string = o.material.name,
-              glass = name === 'glass' || name === 'stem',
-              metal = [
-                'chrome',
-                'copper',
-                'gold',
-                'brass',
-                'silver',
-                'support',
-                'lever'
-              ].includes(name);
-            o.castShadow = !glass;
-            o.receiveShadow = !glass;
-            let color =
-              name === 'mask' || name === 'case'
-                ? lay?.mask || paint.board
-                : name === 'panel'
-                  ? panelColor[p.k]
-                  : name.startsWith('knobmark')
-                    ? '#f6f6ef'
-                    : name.startsWith('knobcap')
-                      ? '#34383d'
-                      : name.startsWith('knob')
-                        ? '#1b1d20'
-                        : name.startsWith('key_')
-                          ? '#3d434a'
-                          : name.startsWith('seg') && name !== 'segdp'
-                            ? '#3b2a28'
-                            : paint[name] || '#eaeae3';
-            const lamp = name.startsWith('led_')
-              ? lay?.leds.find((q) => 'led_' + q.id === name)
-              : undefined;
-            if (lamp) color = lamp.c;
-            if (name.startsWith('band')) {
-              let exp = Math.floor(Math.log10(p.v)) - 1,
-                n = Math.round(p.v / 10 ** exp);
-              color = [
-                bands[Math.floor(n / 10)],
-                bands[n % 10],
-                bands[exp],
-                paint.gold
-              ][+name[4]];
+        for (const o of meshes) {
+          o.userData.shared = true;
+          const name: string = o.material.name,
+            glass = name === 'glass' || name === 'stem',
+            metal = [
+              'chrome',
+              'copper',
+              'gold',
+              'brass',
+              'silver',
+              'support',
+              'lever'
+            ].includes(name);
+          o.castShadow = !glass;
+          o.receiveShadow = !glass;
+          let color =
+            name === 'mask' || name === 'case'
+              ? lay?.mask || paint.board
+              : name === 'panel'
+                ? panelColor[p.k]
+                : name.startsWith('knobmark')
+                  ? '#f6f6ef'
+                  : name.startsWith('knobcap')
+                    ? '#34383d'
+                    : name.startsWith('knob')
+                      ? '#1b1d20'
+                      : name.startsWith('key_')
+                        ? '#3d434a'
+                        : name.startsWith('seg') && name !== 'segdp'
+                          ? '#3b2a28'
+                          : paint[name] || '#eaeae3';
+          const lamp = name.startsWith('led_')
+            ? lay?.leds.find((q) => 'led_' + q.id === name)
+            : undefined;
+          if (lamp) color = lamp.c;
+          if (name.startsWith('band')) {
+            let exp = Math.floor(Math.log10(p.v)) - 1,
+              n = Math.round(p.v / 10 ** exp);
+            color = [
+              bands[Math.floor(n / 10)],
+              bands[n % 10],
+              bands[exp],
+              paint.gold
+            ][+name[4]];
+          }
+          if (name === 'lens') color = led[p.k];
+          const mat = (o.material = new T.MeshStandardNodeMaterial({
+            color,
+            metalness: metal ? 0.84 : glass ? 0.28 : 0.095,
+            roughness: glass ? 0.09 : metal ? 0.254 : 0.42
+          }));
+          if (glass) {
+            mat.transparent = true;
+            mat.opacity = name === 'glass' ? 0.21 : 0.35;
+            mat.depthWrite = false;
+            mat.envMapIntensity = 3;
+          }
+          let start = o.position.clone(),
+            turn0 = o.rotation.y;
+          tick.push(({ f, xray, over }) => {
+            let state = f?.readings[p.id],
+              active = xray === p.id;
+            o.visible = !(active && cut?.hide.includes(name));
+            if (!o.visible) return;
+            if (cut?.ghost.includes(name) && mat.userData.ghost !== active) {
+              // The housing turns to faint glass so the inside shows.
+              mat.userData.ghost = active;
+              mat.transparent = active || glass;
+              mat.opacity = active ? 0.12 : glass ? 0.21 : 1;
+              mat.depthWrite = !active && !glass;
+              mat.needsUpdate = true;
             }
-            if (name === 'lens') color = led[p.k];
-            const mat = (o.material = new T.MeshStandardNodeMaterial({
-              color,
-              metalness: metal ? 0.84 : glass ? 0.28 : 0.095,
-              roughness: glass ? 0.09 : metal ? 0.254 : 0.42
-            }));
-            if (glass) {
-              mat.transparent = true;
-              mat.opacity = name === 'glass' ? 0.21 : 0.35;
-              mat.depthWrite = false;
-              mat.envMapIntensity = 3;
-            }
-            let start = o.position.clone(),
-              turn0 = o.rotation.y;
-            tick.push(({ f, xray, over }) => {
-              let state = f?.readings[p.id],
-                active = xray === p.id;
-              o.visible = !(active && cut?.hide.includes(name));
-              if (!o.visible) return;
-              if (cut?.ghost.includes(name) && mat.userData.ghost !== active) {
-                // The housing turns to faint glass so the inside shows.
-                mat.userData.ghost = active;
-                mat.transparent = active || glass;
-                mat.opacity = active ? 0.12 : glass ? 0.21 : 1;
-                mat.depthWrite = !active && !glass;
+            if (!cut && !metal && !glass) {
+              // For simple packages the housing lifts away from the contacts.
+              o.position.y = start.y + (active ? 0.68 : 0);
+              if (mat.transparent !== active) {
+                mat.transparent = active;
+                mat.opacity = active ? 0.38 : 1;
                 mat.needsUpdate = true;
               }
-              if (!cut && !metal && !glass) {
-                // For simple packages the housing lifts away from the contacts.
-                o.position.y = start.y + (active ? 0.68 : 0);
-                if (mat.transparent !== active) {
-                  mat.transparent = active;
-                  mat.opacity = active ? 0.38 : 1;
-                  mat.needsUpdate = true;
-                }
-              }
-              let brightness = state?.failed
+            }
+            let brightness = state?.failed
+              ? 0
+              : thumb
+                ? 0.57
+                : clamp(((state?.t || 293) - 900) / 1600) ** 2.6;
+            if (lamp) {
+              const a = ledLevel(p, lamp.id, f);
+              mat.color.set(color).multiplyScalar(0.35 + a * 0.65);
+              mat.emissive.set(color).multiplyScalar(a * 2.4);
+              return;
+            }
+            if (name.startsWith('seg') && name !== 'segdp') {
+              const lit = !thumb && !!state?.bits[+name[3]];
+              mat.color.set(lit ? '#ff4a2a' : '#3b2a28');
+              mat.emissive.set(lit ? '#ff2a10' : '#000').multiplyScalar(2.6);
+              return;
+            }
+            if (name.startsWith('key_')) {
+              const on = (p.mode || 'sine') === name.slice(4);
+              mat.color.set(on ? '#ffd15a' : '#3d434a');
+              mat.emissive.set(on ? '#ffb21e' : '#000').multiplyScalar(0.5);
+              return;
+            }
+            if (name === 'capbtn')
+              o.position.y = start.y - (p.on && !thumb ? 0.15 : 0);
+            if (name === 'slider')
+              o.position.x = start.x - (p.on || thumb ? 0 : 1.02);
+            if (name === 'green' && m === 'switch') o.visible = !!p.on || thumb;
+            if (name === 'red' && p.k === 'push')
+              o.position.y = start.y - (p.on ? 0.18 : 0);
+            if (name === 'fan') o.rotation.y = turn0 + fan.angle;
+            if (name === 'dial' && p.k === 'pot')
+              o.rotation.y =
+                p.k === 'pot'
+                  ? p.v * 4 - 2
+                  : p.mode === 'A'
+                    ? 0
+                    : p.mode === 'Ω'
+                      ? -0.83
+                      : 0.83;
+            if (name === 'filament') {
+              mat.emissive
+                .copy(blackbody(state?.t || 2400))
+                .multiplyScalar(brightness * 9);
+              o.visible = !state?.failed;
+              mat.color.set(brightness > 0.1 ? '#fff6ad' : '#363130');
+            }
+            if (name === 'glass' && m === 'bulb') {
+              mat.emissive
+                .set('#ff7005')
+                .multiplyScalar(brightness * (active ? 0.15 : 0.7));
+              mat.opacity = active ? 0.07 : 0.17 + brightness * 0.066;
+            }
+            if (name === 'lens')
+              mat.emissive
+                .set(color)
+                .multiplyScalar(clamp((state?.i || 0) / 0.02) * 1.7);
+            if (name === 'tip')
+              mat.color.set(
+                f?.states[p.id + '.0'] === 'High'
+                  ? '#ff2518'
+                  : f?.states[p.id + '.0'] === 'Low'
+                    ? '#21eb63'
+                    : '#444'
+              );
+            if (name === 'silver' && m === 'fuse' && state?.failed)
+              o.visible = false;
+            if (!glass && name !== 'tip')
+              mat.color
+                .set(color)
+                .lerp(
+                  new T.Color(C.overlays.hot),
+                  over.includes('Heat')
+                    ? clamp(((state?.t || 293) - 293) / 250)
+                    : 0
+                );
+            if (state?.failed) mat.color.multiplyScalar(0.18);
+            if (name === 'lens' && state?.failed) mat.emissive.set(0);
+          });
+        }
+        if (p.k === 'motor') {
+          // A soft blur trails each blade, faint at a crawl and strongest
+          // near the top shown rate, so speed reads without hiding blades.
+          const tex = fanBlur();
+          owned.push(tex);
+          const blur = new T.Mesh(
+              new T.CircleGeometry(1.74, 64),
+              new T.MeshBasicMaterial({
+                map: tex,
+                color: paint.fan,
+                transparent: true,
+                depthWrite: false,
+                side: T.DoubleSide,
+                opacity: 0
+              })
+            ),
+            turn = new T.Group();
+          blur.rotation.x = -Math.PI / 2;
+          turn.position.y = 2.6;
+          turn.add(blur);
+          obj.add(turn);
+          tick.push(({ xray }) => {
+            const a = clamp((Math.abs(fan.rate) - 3) / 15);
+            blur.visible = a > 0 && xray !== p.id;
+            blur.material.opacity = a * 0.9;
+            turn.rotation.y = fan.angle;
+            // The trails sit behind the blades for either direction.
+            blur.scale.y = fan.rate < 0 ? -1 : 1;
+          });
+        }
+        if (m === 'bulb' || m === 'led') {
+          let is = m === 'bulb',
+            color = is ? '#ff8b19' : led[p.k];
+          // The bulb's glass and the LED's dome are this far in radius.
+          const self = is ? 1.5 : 0.7;
+          let lamp = glow(obj, is ? 3.47 : 1.5, is ? 7.8 : 3, color, 0, self),
+            core = glow(
+              obj,
+              is ? 3.46 : 1.5,
+              is ? 3.15 : 1.2,
+              is ? '#ffba43' : color,
+              0,
+              self
+            );
+          core.renderOrder = 4;
+          let spill = pool(obj, is ? 10 : 5, color);
+          let pl = new T.PointLight(color, 0, 8, 1.65);
+          pl.position.y = is ? 3.1 : 1.6;
+          obj.add(pl);
+          tick.push(({ f }) => {
+            let s = f?.readings[p.id],
+              a = s?.failed
                 ? 0
                 : thumb
-                  ? 0.57
-                  : clamp(((state?.t || 293) - 900) / 1600) ** 2.6;
-              if (lamp) {
-                const a = ledLevel(p, lamp.id, f);
-                mat.color.set(color).multiplyScalar(0.35 + a * 0.65);
-                mat.emissive.set(color).multiplyScalar(a * 2.4);
-                return;
-              }
-              if (name.startsWith('seg') && name !== 'segdp') {
-                const lit = !thumb && !!state?.bits[+name[3]];
-                mat.color.set(lit ? '#ff4a2a' : '#3b2a28');
-                mat.emissive.set(lit ? '#ff2a10' : '#000').multiplyScalar(2.6);
-                return;
-              }
-              if (name.startsWith('key_')) {
-                const on = (p.mode || 'sine') === name.slice(4);
-                mat.color.set(on ? '#ffd15a' : '#3d434a');
-                mat.emissive.set(on ? '#ffb21e' : '#000').multiplyScalar(0.5);
-                return;
-              }
-              if (name === 'capbtn')
-                o.position.y = start.y - (p.on && !thumb ? 0.15 : 0);
-              if (name === 'slider')
-                o.position.x = start.x - (p.on || thumb ? 0 : 1.02);
-              if (name === 'green' && m === 'switch')
-                o.visible = !!p.on || thumb;
-              if (name === 'red' && p.k === 'push')
-                o.position.y = start.y - (p.on ? 0.18 : 0);
-              if (name === 'fan') o.rotation.y = turn0 + fan.angle;
-              if (name === 'dial' && p.k === 'pot')
-                o.rotation.y =
-                  p.k === 'pot'
-                    ? p.v * 4 - 2
-                    : p.mode === 'A'
-                      ? 0
-                      : p.mode === 'Ω'
-                        ? -0.83
-                        : 0.83;
-              if (name === 'filament') {
-                mat.emissive
-                  .copy(blackbody(state?.t || 2400))
-                  .multiplyScalar(brightness * 9);
-                o.visible = !state?.failed;
-                mat.color.set(brightness > 0.1 ? '#fff6ad' : '#363130');
-              }
-              if (name === 'glass' && m === 'bulb') {
-                mat.emissive
-                  .set('#ff7005')
-                  .multiplyScalar(brightness * (active ? 0.15 : 0.7));
-                mat.opacity = active ? 0.07 : 0.17 + brightness * 0.066;
-              }
-              if (name === 'lens')
-                mat.emissive
-                  .set(color)
-                  .multiplyScalar(clamp((state?.i || 0) / 0.02) * 1.7);
-              if (name === 'tip')
-                mat.color.set(
-                  f?.states[p.id + '.0'] === 'High'
-                    ? '#ff2518'
-                    : f?.states[p.id + '.0'] === 'Low'
-                      ? '#21eb63'
-                      : '#444'
-                );
-              if (name === 'silver' && m === 'fuse' && state?.failed)
-                o.visible = false;
-              if (!glass && name !== 'tip')
-                mat.color
-                  .set(color)
-                  .lerp(
-                    new T.Color(C.overlays.hot),
-                    over.includes('Heat')
-                      ? clamp(((state?.t || 293) - 293) / 250)
-                      : 0
-                  );
-              if (state?.failed) mat.color.multiplyScalar(0.18);
-              if (name === 'lens' && state?.failed) mat.emissive.set(0);
-            });
-          }
-          if (p.k === 'motor') {
-            // A soft blur trails each blade, faint at a crawl and strongest
-            // near the top shown rate, so speed reads without hiding blades.
-            const tex = fanBlur();
-            owned.push(tex);
-            const blur = new T.Mesh(
-                new T.CircleGeometry(1.74, 64),
-                new T.MeshBasicMaterial({
-                  map: tex,
-                  color: paint.fan,
-                  transparent: true,
-                  depthWrite: false,
-                  side: T.DoubleSide,
-                  opacity: 0
-                })
-              ),
-              turn = new T.Group();
-            blur.rotation.x = -Math.PI / 2;
-            turn.position.y = 2.6;
-            turn.add(blur);
-            obj.add(turn);
-            tick.push(({ xray }) => {
-              const a = clamp((Math.abs(fan.rate) - 3) / 15);
-              blur.visible = a > 0 && xray !== p.id;
-              blur.material.opacity = a * 0.9;
-              turn.rotation.y = fan.angle;
-              // The trails sit behind the blades for either direction.
-              blur.scale.y = fan.rate < 0 ? -1 : 1;
-            });
-          }
-          if (m === 'bulb' || m === 'led') {
-            let is = m === 'bulb',
-              color = is ? '#ff8b19' : led[p.k];
-            // The bulb's glass and the LED's dome are this far in radius.
-            const self = is ? 1.5 : 0.7;
-            let lamp = glow(obj, is ? 3.47 : 1.5, is ? 7.8 : 3, color, 0, self),
-              core = glow(
-                obj,
-                is ? 3.46 : 1.5,
-                is ? 3.15 : 1.2,
-                is ? '#ffba43' : color,
-                0,
-                self
-              );
-            core.renderOrder = 4;
-            let spill = pool(obj, is ? 10 : 5, color);
-            let pl = new T.PointLight(color, 0, 8, 1.65);
-            pl.position.y = is ? 3.1 : 1.6;
-            obj.add(pl);
-            tick.push(({ f }) => {
-              let s = f?.readings[p.id],
-                a = s?.failed
-                  ? 0
-                  : thumb
-                    ? 0.32
-                    : is
-                      ? clamp(((s?.t || 293) - 850) / 1650) ** 3
-                      : clamp((s?.i || 0) / 0.02);
-              lamp.material.opacity = a * 0.55;
-              core.material.opacity = a * 0.51;
-              spill.material.opacity = a * 0.18;
-              pl.intensity = a * (is ? 6 : 4);
-            });
-          }
-          if (!--pending) ready('');
-        })
-        .catch((e) => {
-          console.error(e);
-          ready('Could not load the part. Reload to retry.');
-        });
+                  ? 0.32
+                  : is
+                    ? clamp(((s?.t || 293) - 850) / 1650) ** 3
+                    : clamp((s?.i || 0) / 0.02);
+            lamp.material.opacity = a * 0.55;
+            core.material.opacity = a * 0.51;
+            spill.material.opacity = a * 0.18;
+            pl.intensity = a * (is ? 6 : 4);
+          });
+        }
+        if (!--pending) ready('');
+      };
+      const loaded = models.get(p.k);
+      if (loaded) attach(loaded);
+      else
+        cache
+          .get(p.k)!
+          .then(attach)
+          .catch((e) => {
+            console.error(e);
+            ready('Could not load the part. Reload to retry.');
+          });
     });
     // One dispatch moves all markers. Each lane has a phase and the offset of
     // its branch in an arc-length sampled path atlas.
     if (atlas.length) {
       const count = phases.length / 2;
-      const lut = storage(
-        new T.StorageBufferAttribute(new Float32Array(atlas), 4),
-        'vec4',
-        atlas.length / 4
-      ).toReadOnly();
+      table = new T.StorageBufferAttribute(new Float32Array(atlas), 4);
+      const lut = storage(table, 'vec4', atlas.length / 4).toReadOnly();
       const input = new T.StorageBufferAttribute(new Float32Array(phases), 2);
       const phase = storage(input, 'vec2', count).toReadOnly();
       const result = storage(
@@ -1614,6 +1847,7 @@ export async function start(
     camera.lookAt(x + cx + focus.x, 0, z + cz + focus.z);
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
+    carry(dt);
     for (let fn of tick) fn(o, dt);
     lift();
     renderer.render(scene, camera);
@@ -1636,11 +1870,25 @@ export async function start(
       return wire;
     },
     world(u: number, v: number) {
-      ray.setFromCamera(
-        new T.Vector2((u / w) * 2 - 1, 1 - (v / h) * 2),
-        camera
-      );
-      return ray.ray.intersectPlane(new T.Plane(up, 0), new V())!;
+      return ground(u, v, 0);
+    },
+    // A wire end follows the pointer until it is released.
+    hold({ i, end }: Lift, u: number, v: number) {
+      if (held?.i === i && held.end === end) Object.assign(held, { u, v });
+      else held = { i, end, u, v, up: 0 };
+      resting = undefined;
+    },
+    release() {
+      const lead = held && leads[held.i];
+      if (held && lead)
+        resting = {
+          i: held.i,
+          end: held.end,
+          from: lead.now,
+          pen: lead.pen && [lead.pen.at, lead.pen.aim],
+          t: 0
+        };
+      held = undefined;
     },
     zoom(f: number) {
       zoom = clamp(zoom * f, 0.28, 5);

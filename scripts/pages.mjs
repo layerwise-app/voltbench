@@ -8,6 +8,8 @@ import sharp from 'sharp';
 const dir = join(tmpdir(), 'volt-review');
 mkdirSync(dir, { recursive: true });
 mkdirSync('public/og', { recursive: true });
+// Name pages to capture only those: node scripts/pages.mjs / /parts/pack
+const only = process.argv.slice(2).filter((a) => a.startsWith('/'));
 const paths = [
   '/',
   '/bench',
@@ -18,7 +20,7 @@ const paths = [
   '/parts',
   ...keys.map((k) => '/parts/' + k),
   ...labs.map((_, i) => '/labs/' + (i + 1))
-];
+].filter((p) => !only.length || only.includes(p));
 let browser = await chromium.launch({ channel: 'chrome', headless: true });
 const baseURL = process.env.BENCH_URL;
 for (let width of [1440, 390]) {

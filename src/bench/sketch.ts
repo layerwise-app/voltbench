@@ -3,6 +3,7 @@ import { catalog, fixed, fmt, model, resolve, type Item } from './config.ts';
 import type { Frame } from './engine.ts';
 import {
   gates,
+  hopSize,
   outward,
   quarter,
   reach,
@@ -21,29 +22,33 @@ const leds: Record<string, string> = {
   blue: '#3b8cff',
   white: '#f4f1e4'
 };
+// How a symbol is turned and mirrored on the sheet, and the transform that
+// sets its text upright again.
+type Pose = { r: number; f?: boolean };
+const upright = ({ r, f }: Pose) => (f ? 'scale(1 -1) ' : '') + `rotate(${r})`;
 // Upright text inside a rotated symbol.
 function label(
   x: number,
   z: number,
   text: string,
-  r: number,
+  r: Pose,
   o: { size?: number; anchor?: string; cls?: string } = {}
 ) {
-  return `<text transform="translate(${n(x)} ${n(z)}) rotate(${r})" font-size="${o.size ?? 0.3}" text-anchor="${o.anchor ?? 'middle'}" dominant-baseline="central"${o.cls ? ` class="${o.cls}"` : ''}>${text}</text>`;
+  return `<text transform="translate(${n(x)} ${n(z)}) ${upright(r)}" font-size="${o.size ?? 0.3}" text-anchor="${o.anchor ?? 'middle'}" dominant-baseline="central"${o.cls ? ` class="${o.cls}"` : ''}>${text}</text>`;
 }
 // Text that stays upright and keeps its side of the symbol when rotated.
 function side(
   x: number,
   z: number,
   text: string,
-  r: number,
+  at: Pose,
   anchor: 'start' | 'end',
   size = 0.32
 ) {
-  const q = quarter(r);
+  const q = quarter(at.r);
   const flip = q === 180 ? (anchor === 'start' ? 'end' : 'start') : anchor;
   const a = q === 90 || q === 270 ? 'middle' : flip;
-  return label(x, z, text, q, { size, anchor: a });
+  return label(x, z, text, { ...at, r: q }, { size, anchor: a });
 }
 const zig = (x0: number, x1: number, a = 0.28, k = 6): P[] => {
   const out: P[] = [[x0, 0]],
@@ -110,7 +115,7 @@ function segments(id: string, cx: number, cz: number, w: number, h: number) {
     .map((q, j) => `<path class="seg" data-seg="${id}.${j}" d="${pts(q)}"/>`)
     .join('');
 }
-function body(p: Item, iec: boolean, r: number): string {
+function body(p: Item, iec: boolean, r: Pose): string {
   const k = p.k,
     m = model(k),
     s = symbol(k),
@@ -300,7 +305,9 @@ function body(p: Item, iec: boolean, r: number): string {
       out.push(
         `<rect class="face" x="-0.85" y="-2.6" width="2.5" height="5.2" rx="0.1"/>`
       );
-      out.push(segments(p.id, 0.4, 0, 1.15, 3.4));
+      // The digit itself always reads the right way up.
+      const digit = segments(p.id, 0.4, 0, 1.15, 3.4);
+      out.push(r.f ? `<g transform="scale(1 -1)">${digit}</g>` : digit);
     }
     return out.join('');
   }
@@ -412,7 +419,7 @@ function body(p: Item, iec: boolean, r: number): string {
         `<path d="M-0.75 0L-0.4 -0.4H0.75V0.4H-0.4Z"/>`
       );
       out.push(
-        `<text class="read" data-read="${p.id}" transform="translate(0.15 0) rotate(${r})" font-size="0.36" text-anchor="middle" dominant-baseline="central"></text>`
+        `<text class="read" data-read="${p.id}" transform="translate(0.15 0) ${upright(r)}" font-size="0.36" text-anchor="middle" dominant-baseline="central"></text>`
       );
       break;
     default:
@@ -495,8 +502,12 @@ export function markup(d: Drawing, iec: boolean) {
     out: string[] = [];
   out.push('<g class="wires">');
   d.branches.forEach((b, i) =>
-    out.push(`<path data-net="${b.net}" data-branch="${i}" d="${pts(b.pts)}"/>`)
+    out.push(
+      `<path data-net="${b.net}" data-branch="${i}" d="${d.strokes[i].map(pts).join('')}"/>`
+    )
   );
+  // A wire end in the air, drawn by the renderer each frame.
+  out.push('<path data-held=""/>');
   out.push('</g><g class="dots">');
   for (const [x, z] of d.dots)
     out.push(`<circle cx="${x}" cy="${z}" r="0.12"/>`);
@@ -504,7 +515,7 @@ export function markup(d: Drawing, iec: boolean) {
   for (const p of c.parts) {
     const q = d.places.get(p.id)!;
     out.push(
-      `<g data-part="${p.id}" transform="translate(${q.x} ${q.z}) rotate(${-q.r})">${body(p, iec, q.r)}</g>`
+      `<g data-part="${p.id}" transform="translate(${q.x} ${q.z}) rotate(${-q.r})${q.f ? ' scale(1 -1)' : ''}">${body(p, iec, q)}</g>`
     );
   }
   out.push('</g><g class="labels">');
@@ -514,6 +525,7 @@ export function markup(d: Drawing, iec: boolean) {
       `<text data-label="${p.id}" x="${n(l.x)}" y="${n(l.z)}" text-anchor="${l.anchor}">${l.text}</text>`
     );
   }
+  out.push('</g><g class="symbols"><circle data-tip="" class="hollow" r="0"/>');
   out.push('</g><g class="flows"></g><g class="hits">');
   d.wirePaths.forEach(
     (w, i) => w && out.push(`<path data-wire="${i}" d="${pts(w)}"/>`)
@@ -531,13 +543,13 @@ export function figure(p: Item, iec = false) {
     // The switch body already numbers its two throws.
     shown = (j: number) => named && !(p.k === 'spdt' && j > 0);
   const at = { x: 0, z: 0, r: 0 },
-    out: string[] = [body(p, iec, 0)];
+    out: string[] = [body(p, iec, at)];
   s.pins.forEach(([x, z], j) => {
     out.push(`<circle class="terminal" cx="${x}" cy="${z}" r="0.13"/>`);
     if (!shown(j)) return;
     const [dx, dz] = outward(p.k, at, j);
     out.push(
-      label(x + dx * 0.32, z + dz * 0.42, names[j], 0, {
+      label(x + dx * 0.32, z + dz * 0.42, names[j], at, {
         size: 0.36,
         anchor: dx > 0 ? 'start' : dx < 0 ? 'end' : 'middle',
         cls: 'pinname'
@@ -557,6 +569,18 @@ export function figure(p: Item, iec = false) {
     svg: '<g class="symbols">' + out.join('') + '</g>',
     box: [x0 - pad, z0 - pad, x1 - x0 + pad * 2, z1 - z0 + pad * 2].map(n)
   };
+}
+// Shows the lifted wire along `path`, ending in an open terminal, or hides it.
+export function drawHeld(root: SVGGElement, path?: P[], color = '') {
+  const wire = root.querySelector<SVGPathElement>('[data-held]'),
+    tip = root.querySelector<SVGCircleElement>('[data-tip]');
+  if (!wire || !tip) return;
+  wire.setAttribute('d', path ? pts(path) : '');
+  wire.style.stroke = color;
+  const [x, z] = path?.at(-1) || [0, 0];
+  tip.setAttribute('r', path ? '0.13' : '0');
+  tip.setAttribute('cx', String(n(x)));
+  tip.setAttribute('cy', String(n(z)));
 }
 function reading(p: Item, f?: Frame) {
   const s = f?.readings[p.id],
@@ -578,10 +602,13 @@ function reading(p: Item, f?: Frame) {
   if (p.k === 'amp') return p.id + ' ' + fmt(r, 'A', 1);
   return '';
 }
+const lengths = (p: P[]) =>
+  p.slice(1).map((q, k) => Math.hypot(q[0] - p[k][0], q[1] - p[k][1]));
 type Live = {
   offsets: number[];
   markers: SVGElement[][];
   arrows: boolean | null;
+  d: Drawing;
 };
 const lives = new WeakMap<Element, Live>();
 const reduced =
@@ -600,17 +627,13 @@ export function animate(
   if (!flows) return;
   // State lives with the markers, which React replaces with the markup.
   let live = lives.get(flows);
-  if (!live || live.arrows !== arrows) {
+  if (!live || live.arrows !== arrows || live.d !== d) {
     flows.replaceChildren();
-    live = { offsets: d.branches.map(() => 0), markers: [], arrows };
+    live = { offsets: d.branches.map(() => 0), markers: [], arrows, d };
     lives.set(flows, live);
     const ns = 'http://www.w3.org/2000/svg';
-    d.branches.forEach((b, i) => {
-      let length = 0;
-      for (let k = 1; k < b.pts.length; k++)
-        length +=
-          Math.abs(b.pts[k][0] - b.pts[k - 1][0]) +
-          Math.abs(b.pts[k][1] - b.pts[k - 1][1]);
+    d.branches.forEach((_, i) => {
+      const length = lengths(d.tracks[i]).reduce((s, l) => s + l, 0);
       const count = Math.max(1, Math.round(length / 0.8)),
         list: SVGElement[] = [];
       for (let j = 0; j < count; j++) {
@@ -629,15 +652,9 @@ export function animate(
     d.branches.forEach((b, i) => {
       let current = 0;
       for (const [wi, s] of b.wires) current += s * (f.amps[wi] || 0);
-      let length = 0;
-      const lens: number[] = [];
-      for (let k = 1; k < b.pts.length; k++) {
-        const l =
-          Math.abs(b.pts[k][0] - b.pts[k - 1][0]) +
-          Math.abs(b.pts[k][1] - b.pts[k - 1][1]);
-        lens.push(l);
-        length += l;
-      }
+      const track = d.tracks[i],
+        lens = lengths(track),
+        length = lens.reduce((s, l) => s + l, 0);
       const list = live!.markers[i],
         moving = Math.abs(current) > 1e-7;
       if (run && !reduced && length > 0.01 && moving)
@@ -657,11 +674,22 @@ export function animate(
         let u = (((j + 0.5) / list.length + live!.offsets[i]) % 1) * length,
           k = 0;
         while (k < lens.length - 1 && u > lens[k]) u -= lens[k++];
-        const a = b.pts[k],
-          c = b.pts[k + 1],
+        const a = track[k],
+          c = track[k + 1],
           t = lens[k] ? u / lens[k] : 0,
           x = a[0] + (c[0] - a[0]) * t,
           z = a[1] + (c[1] - a[1]) * t;
+        // A marker on the wire below is out of sight while it passes under.
+        if (
+          d.hops.some(
+            (h) =>
+              Math.abs(x - h.x) < 1e-6 && Math.abs(z - h.z + hopSize) < 0.24
+          ) &&
+          a[0] === c[0]
+        ) {
+          m.style.display = 'none';
+          return;
+        }
         const angle =
           (Math.atan2(c[1] - a[1], c[0] - a[0]) * 180) / Math.PI +
           (current < 0 ? 180 : 0);
@@ -672,10 +700,12 @@ export function animate(
       });
     });
   const colored = over.includes('Voltage') || over.includes('Logic');
-  root.querySelectorAll<SVGPathElement>('.wires path').forEach((el) => {
-    const key = d.netOf[+el.dataset.net!];
-    el.style.stroke = colored && f && key ? tint(key) : '';
-  });
+  root
+    .querySelectorAll<SVGPathElement>('.wires path[data-net]')
+    .forEach((el) => {
+      const key = d.netOf[+el.dataset.net!];
+      el.style.stroke = colored && f && key ? tint(key) : '';
+    });
   for (const p of d.c.parts) {
     const s = f?.readings[p.id];
     const glow = root.querySelector<SVGElement>(`[data-glow="${p.id}"]`);

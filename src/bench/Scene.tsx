@@ -10,9 +10,10 @@ import {
   type Item
 } from './config';
 import type { Options, start } from './render';
-import { extent, sheet } from './schematic';
+import { extent, sheet, without } from './schematic';
 import { markup } from './sketch';
 import { rpmLabel } from './spin';
+import { grab } from './wiring';
 // The 3D fan stands still under reduced motion, so its label claims no slowdown.
 const reduced =
   typeof matchMedia !== 'undefined' &&
@@ -35,6 +36,8 @@ export function Scene({
   choose,
   move,
   pin,
+  from,
+  hold,
   wire,
   spin,
   press
@@ -45,6 +48,10 @@ export function Scene({
   choose: (p: Item) => void;
   move: (p: Item, x: number, z: number) => void;
   pin: (a: string, b?: string) => void;
+  // The first terminal chosen for a new wire.
+  from: string;
+  // Tells the bench which terminal's wire end is in the air.
+  hold: (pin: string) => void;
   wire: (i: number) => void;
   spin: (p: Item, v: number) => void;
   press: (p: Item, on: boolean) => void;
@@ -82,6 +89,7 @@ export function Scene({
         p?: Item;
         id?: string;
         pan: boolean;
+        lifted?: boolean;
       }
     | undefined
   >(undefined);
@@ -89,9 +97,18 @@ export function Scene({
     pinch = useRef(0);
   // The schematic sheet, drawn once per circuit and kept in step with the
   // camera by the renderer.
-  const drawing = o.flat ? sheet(o.c) : undefined,
+  const drawing = !o.flat
+      ? undefined
+      : o.lift
+        ? without(sheet(o.c), o.lift.i)
+        : sheet(o.c),
     art = useMemo(() => (drawing ? markup(drawing, iec) : ''), [drawing, iec]);
   const spot = (p: Item) => drawing?.places.get(p.id);
+  function letGo() {
+    if (!drag.current?.lifted) return;
+    hold('');
+    api.current?.release();
+  }
   function coords(e: React.PointerEvent) {
     const r = canvas.current!.getBoundingClientRect();
     return [e.clientX - r.x, e.clientY - r.y] as const;
@@ -114,6 +131,7 @@ export function Scene({
         if (touches.current.size === 2) {
           let [[x, y]] = touches.current.values();
           pinch.current = Math.hypot(x - a, y - b);
+          letGo();
           drag.current = undefined;
           setLine(undefined);
           capture(e);
@@ -147,7 +165,15 @@ export function Scene({
         let d = drag.current;
         if (!d || !api.current) return;
         const [a, b] = coords(e);
-        if (d.id) setLine([d.a, d.b, a, b]);
+        // A connected wire comes along itself; only a new one is sketched.
+        const lift = d.id ? grab(o.c, d.id, from) : undefined;
+        if (d.id && lift) {
+          if (!d.lifted && Math.hypot(a - d.a, b - d.b) >= 6) {
+            d.lifted = true;
+            hold(d.id);
+          }
+          if (d.lifted) api.current.hold(lift, a, b);
+        } else if (d.id) setLine([d.a, d.b, a, b]);
         else if (d.p && !o.solo) {
           if (Math.hypot(a - d.a, b - d.b) > 5) setLine([a, b, a, b]);
         } else if (d.pan || o.flat) api.current.pan(a - d.x, b - d.z);
@@ -157,12 +183,14 @@ export function Scene({
       }}
       onPointerCancel={() => {
         touches.current.clear();
+        letGo();
         drag.current = undefined;
         setLine(undefined);
       }}
       onPointerUp={(e) => {
         touches.current.delete(e.pointerId);
         let d = drag.current;
+        letGo();
         drag.current = undefined;
         setLine(undefined);
         if (!d || !api.current) return;

@@ -11,7 +11,7 @@ const two =
   'Drive inputs A and B from switches or other gates, then read the output Y. Power and ground come from the board automatically.';
 const entries: Record<string, Entry> = {
   pack: [
-    'Two rechargeable nickel–metal hydride cells in series give about 2.4 V. Chemical reactions push charge out of + and take it back in at −, so the pack can keep a lamp lit for hours.',
+    'Two rechargeable nickel–metal hydride cells in series give about 2.4 V. They lie side by side facing opposite ways, so a short link at one end joins the − of one to the + of the other. Chemical reactions push charge out of + and take it back in at −, so the pack can keep a lamp lit for hours.',
     'Make a complete loop: + to the load, and the load back to −. The red lead is +, and nothing flows until the loop is closed.',
     'Each pack is a 2.4 V source with 60 mΩ of resistance inside it. With a 10 Ω load the terminals read about 2.38 V, because a little voltage is lost inside the cells.',
     'Joining + straight to − makes a short circuit. Only the 60 mΩ inside limits the current, so tens of amps can flow and the cells heat quickly.'

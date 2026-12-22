@@ -140,6 +140,25 @@ export function shadow(p: Item): number[] | undefined {
     Math.max(...zs)
   ];
 }
+// Whether a point in the bench's space is inside a part's body.
+export function inPart(p: Item, x: number, y: number, z: number) {
+  const a = (p.r * Math.PI) / 180,
+    dx = x - p.x,
+    dz = z - p.z,
+    u = dx * Math.cos(a) - dz * Math.sin(a),
+    v = dx * Math.sin(a) + dz * Math.cos(a),
+    [hx, hz] = footprint(p.k),
+    t = tall[p.k];
+  return (
+    (y < 1.35 && Math.abs(u) < hx + 0.15 && Math.abs(v) < hz + 0.15) ||
+    (!!t &&
+      y < t[4] + 0.15 &&
+      u > t[0] - 0.15 &&
+      u < t[1] + 0.15 &&
+      v > t[2] - 0.15 &&
+      v < t[3] + 0.15)
+  );
+}
 // Turn a pen by about 30° per extra pen, toward the viewer when it still
 // points out of its part, otherwise the other way.
 function fan(d: P, out: P, n: number): P {

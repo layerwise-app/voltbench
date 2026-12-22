@@ -2,7 +2,9 @@
 // Units are scene units on a 0.5 grid; x is right and z is down the sheet.
 // Rotation r (degrees) turns a symbol counterclockwise, as on the bench:
 // x' = x cos r + z sin r, z' = −x sin r + z cos r.
+// A flipped symbol is mirrored top to bottom before it is turned.
 import { catalog, fmt, model, type Circuit, type Item } from './config.ts';
+import { planar } from './planar.ts';
 export const G = 0.5;
 export type P = [number, number];
 export type Sym = { hx: number; hz: number; pins: P[] };
@@ -15,7 +17,13 @@ const two = (hx: number, hz: number): Sym => ({
   ]
 });
 export const gates = ['and', 'or', 'nand', 'nor', 'xor'];
+const symbols = new Map<string, Sym>();
 export function symbol(k: string): Sym {
+  let s = symbols.get(k);
+  if (!s) symbols.set(k, (s = shape(k)));
+  return s;
+}
+function shape(k: string): Sym {
   const s = catalog[k],
     m = model(k);
   if (m === 'board') {
@@ -117,7 +125,22 @@ export function turn([x, z]: P, r: number): P {
     s = Math.round(Math.sin(a));
   return [x * c + z * s, -x * s + z * c];
 }
-export type Place = { x: number; z: number; r: number };
+// Terminals in order around the body.
+export const around = (k: string) =>
+  symbol(k)
+    .pins.map(([x, z], j) => [Math.atan2(z, x), j])
+    .sort((a, b) => a[0] - b[0])
+    .map((q) => q[1]);
+export type Place = { x: number; z: number; r: number; f?: boolean };
+const mirror = ([x, z]: P, f?: boolean): P => (f ? [x, -z] : [x, z]);
+// Symbols whose mirror image reaches its pins in another order around the
+// body. Mirroring anything else changes nothing a wire could use.
+export const flips = (k: string) => {
+  const s = symbol(k);
+  return (
+    s.pins.length > 2 || (s.pins.length === 2 && s.pins[0][1] !== s.pins[1][1])
+  );
+};
 const snap = (v: number) => Math.round(v / G) * G;
 // Outward direction of pin j, from the body to the pin end, unrotated.
 function side(s: Sym, j: number): P {
@@ -126,31 +149,45 @@ function side(s: Sym, j: number): P {
     ? [Math.sign(x), 0]
     : [0, Math.sign(z)];
 }
+// A symbol as it lies on the sheet: its terminals and their outward
+// directions, body half extents, and body plus pins as [x0, z0, x1, z1], all
+// relative to its center.
+type Lie = { pins: P[]; out: P[]; half: P; box: number[] };
+const lies = new Map<string, Lie[]>();
+function lie(k: string, r: number, f = false): Lie {
+  let all = lies.get(k);
+  if (!all) lies.set(k, (all = []));
+  const q = quarter(r),
+    key = q / 45 + (f ? 1 : 0);
+  if (!all[key]) {
+    const s = symbol(k),
+      place = (a: P) => turn(mirror(a, f), q),
+      half: P = q % 180 ? [s.hz, s.hx] : [s.hx, s.hz],
+      pins = s.pins.map(place),
+      xs = pins.map((p) => p[0]),
+      zs = pins.map((p) => p[1]);
+    all[key] = {
+      pins,
+      out: s.pins.map((_, j) => place(side(s, j))),
+      half,
+      box: [
+        Math.min(-half[0], ...xs),
+        Math.min(-half[1], ...zs),
+        Math.max(half[0], ...xs),
+        Math.max(half[1], ...zs)
+      ]
+    };
+  }
+  return all[key];
+}
 export function pinAt(k: string, at: Place, j: number): P {
-  const [x, z] = turn(symbol(k).pins[j], at.r);
+  const [x, z] = lie(k, at.r, at.f).pins[j];
   return [at.x + x, at.z + z];
 }
-export function outward(k: string, at: Place, j: number): P {
-  return turn(side(symbol(k), j), at.r);
-}
-// Body half extents after rotation.
-export function extent(k: string, r: number): P {
-  const s = symbol(k);
-  return quarter(r) % 180 ? [s.hz, s.hx] : [s.hx, s.hz];
-}
-// Body plus pins, relative to the center: [x0, z0, x1, z1].
-export function reach(k: string, r: number) {
-  const [hx, hz] = extent(k, r),
-    box = [-hx, -hz, hx, hz];
-  for (const q of symbol(k).pins) {
-    const [x, z] = turn(q, r);
-    box[0] = Math.min(box[0], x);
-    box[1] = Math.min(box[1], z);
-    box[2] = Math.max(box[2], x);
-    box[3] = Math.max(box[3], z);
-  }
-  return box;
-}
+export const outward = (k: string, at: Place, j: number): P =>
+  lie(k, at.r, at.f).out[j];
+export const extent = (k: string, r: number): P => lie(k, r).half;
+export const reach = (k: string, r: number, f = false) => lie(k, r, f).box;
 export function caption(p: Item): string {
   const k = p.k,
     s = catalog[k],
@@ -196,7 +233,8 @@ export function placeOf(p: Item): Place {
   return {
     x: snap(p.sx ?? p.x),
     z: snap(p.sz ?? p.z),
-    r: model(p.k) === 'board' ? 0 : quarter(p.sr ?? p.r)
+    r: model(p.k) === 'board' ? 0 : quarter(p.sr ?? p.r),
+    ...(p.sf ? { f: true } : {})
   };
 }
 // Fewest bends for an orthogonal path that leaves p along d and enters q
@@ -214,12 +252,29 @@ function bends(p: P, d: P, q: P, e: P) {
   return ahead > 0 && vx * ax + vz * az > 0 ? 1 : 3;
 }
 const settled = new WeakMap<Circuit, Circuit>();
+// Recent layouts by what they depend on, so changing a part's value keeps the
+// sheet as it is instead of laying it out again.
+const recent = new Map<string, Pick<Item, 'sx' | 'sz' | 'sr' | 'sf'>[]>();
 // A sheet position for every part: kept where one exists, tidied otherwise.
 export function settle(c: Circuit): Circuit {
   if (c.parts.every(fixed)) return c;
   let out = settled.get(c);
   if (!out) {
-    out = tidy(c, true);
+    const key = JSON.stringify([
+      c.parts.map((p) => [p.id, p.k, p.x, p.z, p.r, p.sx, p.sz, p.sr, p.sf]),
+      c.wires.map((w) => [w.a, w.b])
+    ]);
+    const known = recent.get(key);
+    out = known
+      ? { ...c, parts: c.parts.map((p, i) => ({ ...p, ...known[i] })) }
+      : tidy(c, true);
+    if (!known) {
+      if (recent.size > 20) recent.delete(recent.keys().next().value!);
+      recent.set(
+        key,
+        out.parts.map(({ sx, sz, sr, sf }) => ({ sx, sz, sr, sf }))
+      );
+    }
     settled.set(c, out);
   }
   return out;
@@ -269,10 +324,15 @@ export function tidy(c: Circuit, keep = false): Circuit {
   };
   // Room for the symbol, its pins and its label: beside upright parts,
   // above the rest.
+  // Every pose of each symbol, looked up often enough to matter.
+  const forms = c.parts.map((p) =>
+      [0, 1, 2, 3, 4, 5, 6, 7].map((q) => lie(p.k, (q >> 1) * 90, !!(q & 1)))
+    ),
+    form = (i: number) => forms[i][at[i].r / 45 + (at[i].f ? 1 : 0)];
   const labelWidth = c.parts.map((p) => caption(p).length * 0.22 + 0.4);
   const boxOf = (i: number) => {
     const k = c.parts[i].k,
-      b = reach(k, at[i].r);
+      b = form(i).box;
     if (upright(k, at[i].r))
       return [
         at[i].x + b[0] - 0.5,
@@ -287,6 +347,9 @@ export function tidy(c: Circuit, keep = false): Circuit {
       at[i].z + b[3] + 0.75
     ];
   };
+  // How much the bench's order counts. It gives way to a drawing without
+  // crossings.
+  let loyal = 1;
   const pairCost = (i: number, j: number) => {
     const a = boxOf(i),
       b = boxOf(j);
@@ -296,17 +359,24 @@ export function tidy(c: Circuit, keep = false): Circuit {
     if (ox > 0 && oz > 0) cost += 100 + ox * oz * 10;
     const P = c.parts[i],
       Q = c.parts[j];
-    if (P.x + 1.5 < Q.x && at[i].x > at[j].x) cost += 30;
-    if (Q.x + 1.5 < P.x && at[j].x > at[i].x) cost += 30;
-    if (P.z + 1.5 < Q.z && at[i].z > at[j].z) cost += 30;
-    if (Q.z + 1.5 < P.z && at[j].z > at[i].z) cost += 30;
+    // Neighbors in a row on the bench never end up one above the other.
+    if (
+      Math.abs(P.z - Q.z) < 1.5 &&
+      Math.abs(P.x - Q.x) > 1.5 &&
+      at[i].x === at[j].x
+    )
+      cost += 30 * loyal;
+    if (P.x + 1.5 < Q.x && at[i].x > at[j].x) cost += 30 * loyal;
+    if (Q.x + 1.5 < P.x && at[j].x > at[i].x) cost += 30 * loyal;
+    if (P.z + 1.5 < Q.z && at[i].z > at[j].z) cost += 30 * loyal;
+    if (Q.z + 1.5 < P.z && at[j].z > at[i].z) cost += 30 * loyal;
     // Parts stacked on the bench stay stacked; parts side by side stay so.
     const bx = Math.abs(Q.x - P.x),
       bz = Math.abs(Q.z - P.z),
       sx = Math.abs(at[j].x - at[i].x),
       sz = Math.abs(at[j].z - at[i].z);
-    if (bz > 2 * bx && bz > 2 && sx > sz) cost += 10;
-    if (bx > 2 * bz && bx > 2 && sz > sx) cost += 10;
+    if (bz > 2 * bx && bz > 2 && sx > sz) cost += 10 * loyal;
+    if (bx > 2 * bz && bx > 2 && sz > sx) cost += 10 * loyal;
     return cost;
   };
   const local = (i: number) => {
@@ -413,12 +483,338 @@ export function tidy(c: Circuit, keep = false): Circuit {
       if (!moved) break;
     }
   };
-  polish();
-  // A short seeded annealing run escapes layouts where two parts would have
-  // to move together, then the greedy pass settles the result.
   let seed = 7;
   const random = () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646;
   const movable = sweep.filter((i) => free[i]);
+  // When the shortest wires cross, look for places, turns and mirror images
+  // that let every net run clear. Straight lines between terminals stand in
+  // for the wires while searching, because a circuit that can be drawn
+  // without crossings can be drawn so with straight lines. The router then
+  // judges each candidate.
+  const untangle = () => {
+    const routed = (retries: number) =>
+      routeSheet(c, new Map(c.parts.map((p, i) => [p.id, at[i]])), retries);
+    // A symbol on top of another hides a crossing instead of avoiding it, so
+    // it counts as one.
+    const clash = (i: number) => {
+      const a = form(i).box;
+      let n = 0;
+      for (let j = 0; j < at.length; j++) {
+        if (j === i || !(free[i] || free[j])) continue;
+        const b = form(j).box,
+          dx = at[j].x - at[i].x,
+          dz = at[j].z - at[i].z;
+        if (
+          a[0] < b[2] + dx &&
+          b[0] + dx < a[2] &&
+          a[1] < b[3] + dz &&
+          b[1] + dz < a[3]
+        )
+          n++;
+      }
+      return n;
+    };
+    const clashes = () => at.reduce((s, _, i) => s + clash(i), 0) / 2;
+    if (!routed(0).crossings && !clashes()) return;
+    const grouped = nets(c).map((net) =>
+      net.pins.map((t) => {
+        const [id, j] = t.split('.');
+        return [index.get(id)!, +j] as const;
+      })
+    );
+    const parts = grouped.map((g) => new Set(g.map((q) => q[0])));
+    const touching = c.parts.map((_, i) =>
+      grouped.map((_, g) => g).filter((g) => parts[g].has(i))
+    );
+    // Each net as the shortest tree over points just outside its terminals.
+    const spans = (g: number) => {
+      const ends = grouped[g].map(([i, j]) => {
+        const { pins, out } = form(i);
+        return [
+          at[i].x + pins[j][0] + out[j][0] * 0.4,
+          at[i].z + pins[j][1] + out[j][1] * 0.4
+        ] as P;
+      });
+      return web(ends);
+    };
+    // Lines that cross, or pass too close for wires on the grid to fit.
+    const apart = (s: number[], x: number, z: number) => {
+      const ux = s[2] - s[0],
+        uz = s[3] - s[1],
+        l = ux * ux + uz * uz,
+        t = l
+          ? Math.max(0, Math.min(1, ((x - s[0]) * ux + (z - s[1]) * uz) / l))
+          : 0,
+        dx = x - s[0] - t * ux,
+        dz = z - s[1] - t * uz;
+      return dx * dx + dz * dz;
+    };
+    const cut = (a: number[], b: number[], gap = 0.45) => {
+      if (
+        Math.max(a[0], a[2]) + gap < Math.min(b[0], b[2]) ||
+        Math.max(b[0], b[2]) + gap < Math.min(a[0], a[2]) ||
+        Math.max(a[1], a[3]) + gap < Math.min(b[1], b[3]) ||
+        Math.max(b[1], b[3]) + gap < Math.min(a[1], a[3])
+      )
+        return false;
+      const area = (s: number[], x: number, z: number) =>
+        (s[2] - s[0]) * (z - s[1]) - (s[3] - s[1]) * (x - s[0]);
+      if (
+        area(a, b[0], b[1]) * area(a, b[2], b[3]) <= 0 &&
+        area(b, a[0], a[1]) * area(b, a[2], a[3]) <= 0
+      )
+        return true;
+      const near = gap * gap;
+      return (
+        apart(a, b[0], b[1]) < near ||
+        apart(a, b[2], b[3]) < near ||
+        apart(b, a[0], a[1]) < near ||
+        apart(b, a[2], a[3]) < near
+      );
+    };
+    let lines = grouped.map((_, g) => spans(g));
+    const owner = c.parts.map((p) =>
+      catalog[p.k].pins.map((_, j) =>
+        grouped.findIndex((g) =>
+          g.some(([q, m]) => c.parts[q] === p && m === j)
+        )
+      )
+    );
+    const through = (g: number, i: number) => {
+      const { x, z } = at[i],
+        { pins, out, half, box } = form(i),
+        [hx, hz] = half;
+      let n = 0;
+      for (const a of lines[g]) {
+        if (
+          Math.max(a[0], a[2]) < x + box[0] - 0.8 ||
+          Math.min(a[0], a[2]) > x + box[2] + 0.8 ||
+          Math.max(a[1], a[3]) < z + box[1] - 0.8 ||
+          Math.min(a[1], a[3]) > z + box[3] + 0.8
+        )
+          continue;
+        if (
+          cut(a, [x - hx, z - hz, x + hx, z + hz], 0) ||
+          cut(a, [x - hx, z + hz, x + hx, z - hz], 0)
+        )
+          n++;
+        // Every terminal reaches out of the body and blocks other nets.
+        for (let j = 0; j < pins.length; j++) {
+          if (owner[i][j] === g) continue;
+          const px = x + pins[j][0],
+            pz = z + pins[j][1],
+            [ox, oz] = out[j];
+          if (cut(a, [px - ox, pz - oz, px + ox * 0.35, pz + oz * 0.35])) n++;
+        }
+      }
+      return n;
+    };
+    // Lines of the given nets that cross another line or run through a
+    // symbol, plus any line through the given parts.
+    const tangles = (list: number[], bodies: number[]) => {
+      let n = 0;
+      for (const g of list) {
+        for (let h = 0; h < lines.length; h++) {
+          if (h === g || (h < g && list.includes(h))) continue;
+          for (const a of lines[g])
+            for (const b of lines[h]) if (cut(a, b)) n++;
+        }
+        for (let i = 0; i < c.parts.length; i++) n += through(g, i);
+      }
+      for (const i of bodies)
+        for (let g = 0; g < lines.length; g++)
+          if (!list.includes(g)) n += through(g, i);
+      return n;
+    };
+    const all = grouped.map((_, g) => g);
+    const redo = () => (lines = all.map(spans));
+    // Closes gaps and straightens wires without adding a tangle.
+    const tighten = () => {
+      loyal = 1;
+      redo();
+      const strides = [0, -1, 1, -2, 2, -3, 3, -4, 4, -8, 8, -16, 16, -32, 32];
+      for (let pass = 0; pass < 12; pass++) {
+        let changed = false,
+          knots = tangles(all, []) + clashes(),
+          cost = total();
+        for (const axis of ['x', 'z'] as const)
+          for (const v of new Set(at.map((q) => q[axis]))) {
+            // Everything beyond a line moves in together.
+            const far = at.flatMap((q, i) => (q[axis] >= v ? [i] : []));
+            if (far.length === n || !far.every((i) => free[i])) continue;
+            for (const step of [16, 8, 4, 2, 1]) {
+              const old = at.slice();
+              for (const i of far)
+                at[i] = { ...at[i], [axis]: at[i][axis] - step * G };
+              redo();
+              const s = total(),
+                k = tangles(all, []) + clashes();
+              if (k <= knots && s < cost - 1e-6) {
+                knots = k;
+                cost = s;
+                changed = true;
+              } else {
+                old.forEach((q, i) => (at[i] = q));
+                redo();
+              }
+            }
+          }
+        for (const i of movable) {
+          const start = at[i],
+            weigh = () =>
+              (tangles(touching[i], [i]) + clash(i)) * 1000 + local(i);
+          let pick = start,
+            low = weigh() - 1e-6;
+          for (const pose of poses[i])
+            for (const dx of strides)
+              for (const dz of strides) {
+                at[i] = { x: start.x + dx * G, z: start.z + dz * G, ...pose };
+                // Skip the lines when the place alone is already worse.
+                if (local(i) >= low) continue;
+                for (const g of touching[i]) lines[g] = spans(g);
+                const s = weigh();
+                if (s < low) {
+                  low = s;
+                  pick = at[i];
+                }
+              }
+          at[i] = pick;
+          for (const g of touching[i]) lines[g] = spans(g);
+          if (pick !== start) changed = true;
+        }
+        if (!changed) break;
+      }
+    };
+    const poses = c.parts.map((p) => {
+      const turns = model(p.k) === 'board' ? [0] : [0, 90, 180, 270];
+      return turns.flatMap((r) =>
+        flips(p.k)
+          ? [
+              { r, f: false },
+              { r, f: true }
+            ]
+          : [{ r, f: false }]
+      );
+    });
+    const score = () => {
+      const r = routed(40),
+        knots = r.crossings + clashes();
+      return {
+        knots,
+        s: knots * 1000 + r.effort * 0.4 + total()
+      };
+    };
+    const clean = planar(c, nets(c), around);
+    let kept = at.map((q) => ({ ...q })),
+      best = score().s,
+      fewest = Infinity,
+      closest = kept,
+      found = 0;
+    const home = kept,
+      // Without a clean drawing to find, a short search still thins them out.
+      tries = clean ? 80 : 6,
+      // Fewer on a big sheet, where each one takes longer.
+      runs = Math.max(1, Math.min(tries, Math.round(9000 / n ** 2))),
+      rounds = Math.min(16000, 1500 * movable.length);
+    for (
+      let run = 0;
+      run < runs && found < (run < 4 && n < 12 ? 2 : 1);
+      run++
+    ) {
+      // Start from the bench's order, or carry on from the best so far.
+      const again = run > 2 && run % 2 === 1;
+      (again ? closest : home).forEach((q, i) => (at[i] = { ...q }));
+      loyal = run < 3 ? 1 : run % 3 ? 0.1 : 0.4;
+      redo();
+      let now = 0,
+        low = Infinity,
+        lowest = at.slice(),
+        left = tangles(all, []);
+      const wide = 8 + (run % 5) * 3,
+        hot = again ? 8 + (run % 4) * 6 : 10 + (run % 4) * 12;
+      for (let t = 0; t < rounds; t++) {
+        // Free of tangles late on: tightening does the rest.
+        if (!left && t > rounds * 0.6 && !clashes()) {
+          low = Infinity;
+          break;
+        }
+        const heat = hot * (1 - t / rounds) ** 3 + 0.05,
+          i = movable[Math.floor(random() * movable.length)],
+          reach = 1 + wide * (1 - t / rounds),
+          old = at[i],
+          lined = lines,
+          pose =
+            random() < 0.35
+              ? poses[i][Math.floor(random() * poses[i].length)]
+              : { r: old.r, f: old.f };
+        // Swapping two parts gets past a neighbor that is in the way.
+        const j =
+            random() < 0.12
+              ? movable[Math.floor(random() * movable.length)]
+              : i,
+          other = at[j];
+        const nearby =
+            j === i
+              ? touching[i]
+              : [...new Set([...touching[i], ...touching[j]])],
+          bodies = j === i ? [i] : [i, j],
+          weigh = () => {
+            knots = tangles(nearby, bodies);
+            let s = knots * 40 + local(i) * 0.5;
+            if (j !== i) s += local(j) * 0.5;
+            return s;
+          };
+        let knots = 0;
+        const before = weigh(),
+          untied = knots;
+        if (j !== i) {
+          at[i] = { ...old, x: other.x, z: other.z };
+          at[j] = { ...other, x: old.x, z: old.z };
+        } else
+          at[i] = {
+            x: old.x + Math.round((random() - 0.5) * 2 * reach) * G,
+            z: old.z + Math.round((random() - 0.5) * 2 * reach) * G,
+            ...pose
+          };
+        lines = lined.slice();
+        for (const g of nearby) lines[g] = spans(g);
+        const change = weigh() - before;
+        if (change <= 0 || random() < Math.exp(-change / heat)) {
+          now += change;
+          left += knots - untied;
+          if (now < low - 1e-6 && t > rounds / 2) {
+            low = now;
+            lowest = at.slice();
+          }
+        } else {
+          at[i] = old;
+          if (j !== i) at[j] = other;
+          lines = lined;
+        }
+      }
+      if (low < Infinity) lowest.forEach((q, i) => (at[i] = q));
+      redo();
+      const knots = tangles(all, []) + clashes();
+      // Routing is the slow part, so only promising places are routed.
+      if (knots >= fewest && knots) continue;
+      fewest = knots;
+      closest = at.map((q) => ({ ...q }));
+      // Tangled places are only a start for the next run while clean ones exist.
+      if (knots && clean) continue;
+      tighten();
+      const { knots: crossed, s } = score();
+      if (!crossed) found++;
+      if (s < best) {
+        best = s;
+        kept = at.map((q) => ({ ...q }));
+      }
+    }
+    loyal = 1;
+    kept.forEach((q, i) => (at[i] = q));
+  };
+  polish();
+  // A short seeded annealing run escapes layouts where two parts would have
+  // to move together, then the greedy pass settles the result.
   if (movable.length > 1) {
     let now = total(),
       best = now,
@@ -450,6 +846,7 @@ export function tidy(c: Circuit, keep = false): Circuit {
     keepAt.forEach((q, i) => (at[i] = q));
     polish();
   }
+  if (movable.length > 1) untangle();
   // Center a fully tidied sheet on the origin.
   let mx = 0,
     mz = 0;
@@ -469,9 +866,37 @@ export function tidy(c: Circuit, keep = false): Circuit {
   return {
     ...c,
     parts: c.parts.map((p, i) =>
-      free[i] ? { ...p, sx: at[i].x - mx, sz: at[i].z - mz, sr: at[i].r } : p
+      free[i]
+        ? {
+            ...p,
+            sx: at[i].x - mx,
+            sz: at[i].z - mz,
+            sr: at[i].r,
+            sf: at[i].f || undefined
+          }
+        : p
     )
   };
+}
+// The shortest tree of straight lines over some points: [x0, z0, x1, z1] each.
+function web(ends: P[]) {
+  const out: number[][] = [],
+    near = ends.map(() => [Infinity, 0]),
+    done = ends.map(() => false);
+  let v = 0;
+  for (let k = 1; k < ends.length; k++) {
+    done[v] = true;
+    let next = -1;
+    for (let u = 0; u < ends.length; u++) {
+      if (done[u]) continue;
+      const d = Math.hypot(ends[u][0] - ends[v][0], ends[u][1] - ends[v][1]);
+      if (d < near[u][0]) near[u] = [d, v];
+      if (next < 0 || near[u][0] < near[next][0]) next = u;
+    }
+    out.push([...ends[near[next][1]], ...ends[next]]);
+    v = next;
+  }
+  return out;
 }
 type Net = { pins: string[]; wires: number[] };
 export function nets(c: Circuit): Net[] {
@@ -554,10 +979,19 @@ export type Label = {
   anchor: 'start' | 'middle' | 'end';
   text: string;
 };
+// Where two nets cross without joining. The wire across the sheet hops over
+// the one that runs down it, which breaks under the hop.
+export type Hop = { x: number; z: number };
+export const hopSize = 0.2;
 export type Drawing = {
   c: Circuit;
   places: Map<string, Place>;
   branches: Branch[];
+  // Each branch as drawn, following its hops, and as strokes with a gap where
+  // it passes under one.
+  tracks: P[][];
+  strokes: P[][][];
+  hops: Hop[];
   dots: P[];
   wirePaths: P[][];
   netOf: string[];
@@ -573,8 +1007,12 @@ export function sheet(input: Circuit): Drawing {
   }
   return d;
 }
-function draw(c: Circuit): Drawing {
-  const places = new Map(c.parts.map((p) => [p.id, placeOf(p)]));
+// Routes every net on the grid for the given places, shortest first. When
+// wires of different nets cross, each retry takes up two nets that cross and
+// lays them again, with crossings dear and the spot they fought over dearer
+// each time. The state with the fewest crossings wins.
+// `effort` is the length and bends of the result.
+function routeSheet(c: Circuit, places: Map<string, Place>, retries = 60) {
   const kinds = new Map(c.parts.map((p) => [p.id, p.k]));
   const pinPos = (t: string) => {
     const [id, j] = t.split('.');
@@ -590,7 +1028,7 @@ function draw(c: Circuit): Drawing {
     z1 = -Infinity;
   for (const p of c.parts) {
     const q = places.get(p.id)!,
-      b = reach(p.k, q.r);
+      b = reach(p.k, q.r, q.f);
     x0 = Math.min(x0, q.x + b[0]);
     z0 = Math.min(z0, q.z + b[1]);
     x1 = Math.max(x1, q.x + b[2]);
@@ -660,17 +1098,8 @@ function draw(c: Circuit): Drawing {
       netOf[ni] ??= t;
     })
   );
-  // Edge owners (horizontal from v to v+1, vertical from v to v+W), and the
-  // net that runs through each node with its axes: bit 1 across, bit 2 down.
-  const hEdge = new Int32Array(N).fill(-1),
-    vEdge = new Int32Array(N).fill(-1),
-    use = new Uint8Array(N),
-    user = new Int32Array(N).fill(-1);
   const steps = [1, -1, W, -W];
   const dirIndex = ([x, z]: P) => (x > 0 ? 0 : x < 0 ? 1 : z > 0 ? 2 : 3);
-  const edge = (a: number, b: number): [Int32Array, number] =>
-    Math.abs(a - b) === 1 ? [hEdge, Math.min(a, b)] : [vEdge, Math.min(a, b)];
-  const trees: Map<number, number[]>[] = [];
   const order = list
     .map((net, i) => {
       const ps = net.pins.map(pinPos),
@@ -685,7 +1114,59 @@ function draw(c: Circuit): Drawing {
     .map((a) => a[0]);
   const cost = new Float32Array(N * 4),
     from = new Int32Array(N * 4);
-  for (const ni of order) {
+  // Edge owners (horizontal from v to v+1, vertical from v to v+W), and the
+  // nets that run through each node across and down the sheet.
+  const hEdge = new Int32Array(N).fill(-1),
+    vEdge = new Int32Array(N).fill(-1),
+    rows = new Int32Array(N).fill(-1),
+    cols = new Int32Array(N).fill(-1),
+    // Extra cost of nodes that wires have fought over.
+    sore = new Float32Array(N);
+  const edge = (a: number, b: number): [Int32Array, number] =>
+    Math.abs(a - b) === 1 ? [hEdge, Math.min(a, b)] : [vEdge, Math.min(a, b)];
+  const trees: Map<number, number[]>[] = [],
+    efforts: number[] = [],
+    // Connections that found no clear path.
+    stuck: number[] = [];
+  const rip = (ni: number) => {
+    for (const layer of [hEdge, vEdge, rows, cols])
+      for (let v = 0; v < N; v++) if (layer[v] === ni) layer[v] = -1;
+  };
+  // How far each node lies from the straight lines that would join a net.
+  // Wires that keep to lines that don't cross pass every symbol on the side
+  // that keeps them apart.
+  const guides: Float32Array[] = [];
+  const guide = (ni: number) =>
+    (guides[ni] ??= Float32Array.from(
+      { length: N },
+      ((lines) => (_, v) => {
+        const [x, z] = toP(v);
+        let d = Infinity;
+        for (const [ax, az, bx, bz] of lines) {
+          const ux = bx - ax,
+            uz = bz - az,
+            l = ux * ux + uz * uz,
+            t = l
+              ? Math.max(0, Math.min(1, ((x - ax) * ux + (z - az) * uz) / l))
+              : 0;
+          d = Math.min(d, Math.hypot(x - ax - t * ux, z - az - t * uz));
+        }
+        return d;
+      })(
+        web(
+          list[ni].pins.map((t) => {
+            const [x, z] = pinPos(t),
+              [dx, dz] = pinDir(t);
+            return [x + dx * 0.4, z + dz * 0.4];
+          })
+        )
+      )
+    ));
+  const connect = (ni: number, toll: number, pull = 0) => {
+    const lane = pull ? guide(ni) : undefined;
+
+    let effort = 0;
+    stuck[ni] = 0;
     const net = list[ni],
       adj = new Map<number, number[]>(),
       pinNodes = new Map(net.pins.map((t) => [node(pinPos(t)), t]));
@@ -734,7 +1215,8 @@ function draw(c: Circuit): Drawing {
           break;
         }
         // Crossings run straight through: no turning on another net's wire.
-        const crossing = user[v] >= 0 && user[v] !== ni;
+        const crossing =
+          (rows[v] >= 0 && rows[v] !== ni) || (cols[v] >= 0 && cols[v] !== ni);
         for (let nd = 0; nd < 4; nd++) {
           if (nd === (dir ^ 1)) continue;
           if (crossing && nd !== dir) continue;
@@ -749,14 +1231,17 @@ function draw(c: Circuit): Drawing {
           if (b === -2 || (b >= 0 && b !== ni)) continue;
           const [arr, e] = edge(v, m);
           if (arr[e] >= 0) continue;
-          let step = 1 + near[m] * 0.6;
+          let step = 1 + near[m] * 0.6 + sore[m];
+          if (lane) step += lane[m] * pull;
           if (nd !== dir) step += 2.5;
-          const axis = nd < 2 ? 1 : 2;
-          if (user[m] >= 0 && user[m] !== ni) {
-            // Never along or onto another net, and never join our own
-            // tree where another net crosses it.
-            if (use[m] & axis || use[m] === 3 || tree.has(m)) continue;
-            step += 3;
+          const [along, over] =
+            nd < 2 ? [rows[m], cols[m]] : [cols[m], rows[m]];
+          // Never along or onto another net, and never join our own tree
+          // where another net crosses it.
+          if (along >= 0 && along !== ni) continue;
+          if (over >= 0 && over !== ni) {
+            if (tree.has(m)) continue;
+            step += toll;
           }
           if (tree.has(m)) {
             const pin = pinNodes.get(m);
@@ -773,6 +1258,7 @@ function draw(c: Circuit): Drawing {
       }
       if (goal < 0) {
         // No clear path: join the nearest tree node with an L.
+        stuck[ni]++;
         let best = -1,
           bd = Infinity;
         const [sx, sz] = toP(start);
@@ -806,24 +1292,99 @@ function draw(c: Circuit): Drawing {
         tree.add(start);
         continue;
       }
+      // What it would cost on an empty sheet, in length and bends.
+      for (let st = goal; from[st] >= 0; st = from[st])
+        effort += 1 + ((st ^ from[st]) & 3 ? 2.5 : 0);
       for (let st = goal; from[st] >= 0; st = from[st]) {
         const a = st >> 2,
           b = from[st] >> 2,
           [arr, e] = edge(a, b),
-          axis = Math.abs(a - b) === 1 ? 1 : 2;
+          layer = Math.abs(a - b) === 1 ? rows : cols;
         arr[e] = ni;
         for (const v of [a, b]) {
-          if (user[v] < 0 || user[v] === ni) {
-            user[v] = ni;
-            use[v] |= axis;
-          }
+          layer[v] = ni;
           tree.add(v);
         }
         link(a, b);
       }
       tree.add(start);
     }
+    efforts[ni] = effort;
+  };
+  const crossings = () => {
+    const out: number[] = [];
+    for (let v = 0; v < N; v++)
+      if (rows[v] >= 0 && cols[v] >= 0 && rows[v] !== cols[v]) out.push(v);
+    return out;
+  };
+  const sum = (a: number[]) => a.reduce((s, v) => s + v, 0);
+  const judge = (at: number[]) => ({
+    trees: trees.slice(),
+    crossings: at.length + sum(stuck) * 10,
+    effort: sum(efforts)
+  });
+  for (const ni of order) connect(ni, 3);
+  let knots = crossings(),
+    best = judge(knots);
+  const reworked = best.crossings > 0;
+  for (let k = 0; best.crossings && k < retries; k++) {
+    // Alternate rounds that keep to the straight lines and rounds that don't.
+    const pull = k % 24 < 12 ? 0.5 : 0;
+    if (k % 12 === 0) {
+      // Start over with crossings dear, or the cheap ones stay put.
+      if (k < 24) sore.fill(0);
+      for (const ni of order) rip(ni);
+      for (const ni of order) connect(ni, 60, pull);
+    } else {
+      const jam = stuck.findIndex((n) => n),
+        v = knots[(k * 7) % (knots.length || 1)],
+        pair = knots.length
+          ? [rows[v], cols[v]]
+          : [jam, (jam + k) % list.length];
+      if (knots.length) sore[v] += 6;
+      if (k & 1) pair.reverse();
+      for (const ni of pair) rip(ni);
+      for (const ni of pair) connect(ni, 60, pull);
+    }
+    knots = crossings();
+    const now = judge(knots);
+    if (
+      now.crossings < best.crossings ||
+      (now.crossings === best.crossings && now.effort < best.effort)
+    )
+      best = now;
   }
+  if (reworked && !best.crossings) {
+    // Once clear, lay each net again by the shortest clear way: it drops the
+    // steps left from following a slanted line.
+    sore.fill(0);
+    for (let turn = 0; turn < 2; turn++)
+      for (const ni of order) {
+        rip(ni);
+        connect(ni, 1e4);
+      }
+    const now = judge(crossings());
+    if (!now.crossings && now.effort < best.effort) best = now;
+  }
+  return {
+    list,
+    netOf,
+    trees: best.trees,
+    crossings: best.crossings,
+    effort: best.effort,
+    node,
+    toP,
+    pinPos,
+    frame: [x0, z0, x1, z1] as [number, number, number, number]
+  };
+}
+function draw(c: Circuit): Drawing {
+  const places = new Map(c.parts.map((p) => [p.id, placeOf(p)]));
+  const { list, netOf, trees, node, toP, pinPos, frame } = routeSheet(
+    c,
+    places
+  );
+  let [x0, z0, x1, z1] = frame;
   // Branches between junctions and terminals, and junction dots.
   const branches: Branch[] = [],
     dots: P[] = [],
@@ -898,6 +1459,21 @@ function draw(c: Circuit): Drawing {
     const q = places.get(p.id)!,
       [hx, hz] = extent(p.k, q.r),
       m = margin(p.k);
+    // A transistor's terminal letters stand outside its circle.
+    if (model(p.k) === 'npn')
+      for (const at of [
+        [0.72, -1.05],
+        [0.72, 1.05],
+        [-1.05, -0.22]
+      ] as P[]) {
+        const [x, z] = turn(mirror(at, q.f), q.r);
+        taken.push([
+          q.x + x - 0.1,
+          q.z + z - 0.13,
+          q.x + x + 0.1,
+          q.z + z + 0.13
+        ]);
+      }
     taken.push([q.x - hx - m, q.z - hz - m, q.x + hx + m, q.z + hz + m]);
   }
   const segs: [P, P][] = [];
@@ -985,6 +1561,7 @@ function draw(c: Circuit): Drawing {
     c,
     places,
     branches,
+    ...lines(branches),
     dots,
     wirePaths,
     netOf,
@@ -1010,4 +1587,166 @@ function simplify(pts: P[]): P[] {
     out.push(p);
   }
   return out;
+}
+// Finds the crossings and draws the hops. Two nets only ever cross at right
+// angles, one straight across and one straight down.
+function lines(
+  branches: Branch[]
+): Pick<Drawing, 'tracks' | 'strokes' | 'hops'> {
+  const runs = branches.flatMap((b, i) =>
+      b.pts.slice(1).map((q, k) => ({ i, k, net: b.net, p: b.pts[k], q }))
+    ),
+    hops = new Map<string, Hop>(),
+    over = new Map<string, number[]>(),
+    under = new Map<string, number[]>(),
+    note = (m: Map<string, number[]>, key: string, v: number) =>
+      m.set(key, [...(m.get(key) || []), v]);
+  const within = (v: number, a: number, b: number) =>
+    v > Math.min(a, b) - 1e-6 && v < Math.max(a, b) + 1e-6;
+  for (const h of runs) {
+    if (h.p[1] !== h.q[1] || h.p[0] === h.q[0]) continue;
+    for (const v of runs) {
+      const x = v.p[0],
+        z = h.p[1];
+      if (
+        v.net === h.net ||
+        v.q[0] !== x ||
+        v.p[1] === v.q[1] ||
+        !within(x, h.p[0], h.q[0]) ||
+        !within(z, v.p[1], v.q[1])
+      )
+        continue;
+      hops.set(x + ',' + z, { x, z });
+      note(over, h.i + ':' + h.k, x);
+      note(under, v.i + ':' + v.k, z);
+    }
+  }
+  const tracks: P[][] = [],
+    strokes: P[][][] = [],
+    r = hopSize;
+  branches.forEach((b, i) => {
+    const track: P[] = [b.pts[0]],
+      parts: P[][] = [[b.pts[0]]];
+    for (let k = 1; k < b.pts.length; k++) {
+      const p = b.pts[k - 1],
+        q = b.pts[k],
+        key = i + ':' + (k - 1),
+        sx = Math.sign(q[0] - p[0]),
+        sz = Math.sign(q[1] - p[1]);
+      const add = (a: P) => {
+        track.push(a);
+        parts.at(-1)!.push(a);
+      };
+      for (const x of [...new Set(over.get(key))].sort((u, v) => (u - v) * sx))
+        for (let s = 0; s <= 12; s++) {
+          const a = (Math.PI * s) / 12;
+          add([x - sx * r * Math.cos(a), p[1] - r * Math.sin(a)]);
+        }
+      for (const z of [...new Set(under.get(key))].sort(
+        (u, v) => (u - v) * sz
+      )) {
+        // The gap sits where the hop's crown passes, a hop's height up.
+        const crown = z - r,
+          a: P = [p[0], crown - sz * 0.13],
+          c: P = [p[0], crown + sz * 0.13];
+        add(a);
+        track.push(c);
+        parts.push([c]);
+      }
+      add(q);
+    }
+    tracks.push(track);
+    strokes.push(parts);
+  });
+  return { tracks, strokes, hops: [...hops.values()] };
+}
+const lifts = new WeakMap<Drawing, Map<number, Drawing>>();
+// The sheet with wire `i` lifted off: the stretches only it used are gone and
+// everything else stays where it is.
+export function without(d: Drawing, i: number): Drawing {
+  let mine = lifts.get(d);
+  if (!mine) lifts.set(d, (mine = new Map()));
+  let out = mine.get(i);
+  if (!out) mine.set(i, (out = unhook(d, i)));
+  return out;
+}
+function unhook(d: Drawing, i: number): Drawing {
+  const own = d.branches.find((b) => b.wires.some(([w]) => w === i))?.net,
+    branches = d.branches
+      .filter((b) => !b.wires.length || b.wires.some(([w]) => w !== i))
+      .map((b) => ({ ...b, wires: b.wires.filter(([w]) => w !== i) })),
+    rest = branches.filter((b) => b.net === own);
+  // Stretches that touch must still belong to one net. When the wire was what
+  // joined two nets on a shared stretch, the sheet is drawn anew.
+  const wires = d.c.wires.map((w, j) => (j === i ? { ...w, b: w.a } : w)),
+    group = new Map<number, number>();
+  nets({ ...d.c, wires }).forEach((net, g) =>
+    net.wires.forEach((w) => group.set(w, g))
+  );
+  const at = new Map<string, number>();
+  let mixed = false,
+    spread = true;
+  while (spread && !mixed) {
+    spread = false;
+    for (const b of rest) {
+      const ends = [b.pts[0].join(), b.pts.at(-1)!.join()],
+        ids = new Set([
+          ...b.wires.map(([w]) => group.get(w)!),
+          ...ends.flatMap((e) => at.get(e) ?? [])
+        ]);
+      if (ids.size > 1) mixed = true;
+      for (const g of ids)
+        for (const e of ends)
+          if (!at.has(e)) {
+            at.set(e, g);
+            spread = true;
+          }
+    }
+  }
+  if (mixed) return draw({ ...d.c, wires });
+  const pins = new Set(
+      d.c.parts.flatMap((p) =>
+        symbol(p.k).pins.map((_, j) =>
+          pinAt(p.k, d.places.get(p.id)!, j).join()
+        )
+      )
+    ),
+    ends = (list: Branch[], q: string) =>
+      list.reduce(
+        (s, b) => s + +(b.pts[0].join() === q) + +(b.pts.at(-1)!.join() === q),
+        +pins.has(q)
+      );
+  return {
+    ...d,
+    branches,
+    ...lines(branches),
+    dots: d.dots.filter((q) => {
+      const key = q.join();
+      return ends(branches, key) >= 3;
+    }),
+    wirePaths: d.wirePaths.map((w, j) => (j === i ? [] : w))
+  };
+}
+// A wire's path from its fixed terminal, with the other end moved to `to`.
+// The last corner slides along, so the wire stays square and keeps its shape.
+export function stretch(path: P[], to: P): P[] {
+  const out = path.map((p): P => [...p]),
+    n = out.length - 1;
+  if (n < 1) return simplify([out[0], [to[0], out[0][1]], to]);
+  const flat = out[n][1] === out[n - 1][1];
+  if (n === 1) {
+    // A straight wire steps halfway along.
+    const [p, q] = path,
+      mid = flat ? (p[0] + to[0]) / 2 : (p[1] + to[1]) / 2;
+    return simplify(
+      q[0] === to[0] && q[1] === to[1]
+        ? out
+        : flat
+          ? [p, [mid, p[1]], [mid, to[1]], to]
+          : [p, [p[0], mid], [to[0], mid], to]
+    );
+  }
+  out[n] = to;
+  out[n - 1] = flat ? [out[n - 1][0], to[1]] : [to[0], out[n - 1][1]];
+  return simplify(out);
 }

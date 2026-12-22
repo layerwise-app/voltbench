@@ -11,7 +11,10 @@ await p.addStyleTag({
 await p.waitForFunction(
   () => window.load && document.querySelector('canvas[data-backend]')
 );
-for (let k of keys) {
+// Name parts to redraw only those: node scripts/thumb.mjs pack aa
+for (let k of keys.filter(
+  (k) => !process.argv[2] || process.argv.includes(k)
+)) {
   await p.evaluate((k) => window.load(k), k);
   await p.waitForTimeout(k === 'pack' ? 1200 : 340);
   let buf = await p.screenshot({

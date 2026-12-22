@@ -64,6 +64,7 @@ import { Scene, type View } from './Scene';
 import type { Options } from './render';
 import { ribbons } from './route';
 import { placeOf, settle, tidy } from './schematic';
+import { grab, lifted, reconnect } from './wiring';
 export const welcomed = 'voltbench-welcomed';
 export function Header({ action }: { action?: (s: string) => void }) {
   const path = useRouterState({ select: (s) => s.location.pathname });
@@ -127,6 +128,7 @@ export function Bench({
     [sel, select] = useState(''),
     [wi, setWi] = useState(-1),
     [from, connect] = useState(''),
+    [held, hold] = useState(''),
     [run, play] = useState(lesson === undefined),
     [flat, view] = useState(false),
     [over, toggle] = useState(['Current']),
@@ -147,7 +149,20 @@ export function Bench({
   const active = c.parts.find((p) => p.id === sel),
     wire = c.wires[wi],
     logic = c.parts.some((p) => model(p.k) === 'board');
-  cur.current = { c, f, flat, over, xray, selected: sel, run, arrows, solo };
+  // The wire end in the air, if a drag holds one.
+  const lift = held ? grab(c, held, from) : undefined;
+  cur.current = {
+    c,
+    f,
+    flat,
+    over,
+    xray,
+    selected: sel,
+    run,
+    arrows,
+    solo,
+    lift
+  };
   const lab = lesson === undefined ? undefined : labs[lesson];
   const { theme, setTheme } = useTheme();
   const [answer, predict] = useState(-1),
@@ -224,6 +239,8 @@ export function Bench({
   }, [c]);
   useEffect(() => {
     if (!lab || answer < 0 || !f || !lab.steps[stage] || !run) return;
+    // A wire on its way to a terminal is not an answer yet.
+    if (lift || f.lifted) return;
     if (lab.steps[stage][1](f, c, done ? 'Complete' : xray ? 'Inside' : tool)) {
       let j = stage + 1;
       advance(j);
@@ -573,7 +590,8 @@ export function Bench({
       z,
       sx: undefined,
       sz: undefined,
-      sr: undefined
+      sr: undefined,
+      sf: undefined
     };
     let wires = c.wires;
     if (insert >= 0 && catalog[k].pins.length === 2) {
@@ -656,18 +674,18 @@ export function Bench({
       connect(a);
       return;
     }
-    const i = c.wires.findIndex((w) => w.a === a || w.b === a);
-    if (
+    const end = branch ? undefined : grab(c, a, from);
+    if (end) {
+      const moved = reconnect(c, end, b);
+      if (moved) edit(moved);
+    } else if (
       a !== b &&
       !c.wires.some((w) => (w.a === a && w.b === b) || (w.b === a && w.a === b))
-    ) {
-      let wires = [...c.wires];
-      if (i >= 0 && !from && !branch) {
-        let w = wires[i];
-        wires[i] = w.a === a ? { ...w, a: b } : { ...w, b };
-      } else wires.push({ a, b, c: a.endsWith('.1') ? 1 : 0 });
-      edit({ ...c, wires });
-    }
+    )
+      edit({
+        ...c,
+        wires: [...c.wires, { a, b, c: a.endsWith('.1') ? 1 : 0 }]
+      });
     clear();
   }
   useEffect(() => {
@@ -727,8 +745,13 @@ export function Bench({
     };
   }, [reset]);
   useEffect(() => {
-    worker.current?.postMessage({ c, run });
-  }, [c, run, reset]);
+    // A lifted end is disconnected, so the circuit runs without that wire.
+    worker.current?.postMessage({
+      c: lift ? lifted(c, lift) : c,
+      lifted: !!lift,
+      run
+    });
+  }, [c, run, reset, lift?.i, lift?.end]);
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if ((e.target as HTMLElement).matches('input,select,textarea')) return;
@@ -814,6 +837,8 @@ export function Bench({
           iec={iec}
           choose={choose}
           pin={pin}
+          from={from}
+          hold={hold}
           move={(p, x, z) =>
             flat
               ? redraw(p, {
@@ -1524,7 +1549,7 @@ export function Bench({
   );
 }
 const inside: Record<string, string> = {
-  pack: 'Two rechargeable cells in a holder.',
+  pack: 'Two rechargeable cells facing opposite ways. The link at one end joins them in series.',
   aa: 'Zinc anode · separator · manganese dioxide cathode',
   bulb: 'Tungsten coil and support wires. The filament cools as current falls.',
   motor:
